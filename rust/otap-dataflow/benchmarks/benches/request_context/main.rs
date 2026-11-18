@@ -13,12 +13,15 @@ use std::sync::Arc;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use otel_arrow_dfe_config::ContextEntryName;
-use otel_arrow_dfe_config::transport_headers::{TransportHeader, TransportHeaders, ValueKind};
-use otel_arrow_dfe_config::transport_headers_policy::{
-    CaptureDefaults, CaptureRule, CompiledHeaderCapturePolicy, HeaderCapturePolicy,
-    HeaderPropagationPolicy, NameStrategy, PropagationDefault, PropagationSelector,
-    PropagationSelectorType,
+use otel_arrow_dfe_config::context::transport_headers::{
+    TransportHeader, TransportHeaders, ValueKind,
 };
+use otel_arrow_dfe_config::context::transport_policy::{
+    CaptureDefaults, CaptureRule, CompiledHeaderCapturePolicy, HeaderCapturePolicy,
+    HeaderPropagationPolicy as HeaderPropagationConfig, NameStrategy, PropagationDefault,
+    PropagationSelector, PropagationSelectorType,
+};
+use otel_arrow_dfe_engine::pdata_context::CompiledHeaderPropagationPolicy as HeaderPropagationPolicy;
 use rdkafka::message::{Header, Headers, OwnedHeaders};
 use tonic::metadata::{KeyAndValueRef, MetadataKey, MetadataMap, MetadataValue};
 
@@ -69,7 +72,7 @@ impl ConsumerCase {
             Self::Stored => NameStrategy::StoredName,
             Self::Original => NameStrategy::Preserve,
         };
-        Some(HeaderPropagationPolicy::new(
+        let policy = HeaderPropagationConfig::new(
             PropagationDefault {
                 selector: PropagationSelector {
                     selector_type: PropagationSelectorType::AllCaptured,
@@ -79,7 +82,11 @@ impl ConsumerCase {
                 ..PropagationDefault::default()
             },
             vec![],
-        ))
+        );
+        Some(
+            HeaderPropagationPolicy::compile_standalone(policy, &[])
+                .expect("propagation policy compiles"),
+        )
     }
 
     const fn preserves_original_names(self) -> bool {

@@ -3,7 +3,7 @@
 
 //! Contract between the shared polling core and database-specific drivers.
 
-use super::page::{CompositeCursor, QueryPage};
+use super::page::{Cursor, QueryPage};
 use super::query::CompiledQuery;
 use super::row::ColumnMetadata;
 use async_trait::async_trait;
@@ -15,6 +15,10 @@ use std::error::Error;
 pub enum DatabaseSystem {
     /// Oracle Database.
     Oracle,
+    /// Microsoft SQL Server.
+    SqlServer,
+    /// PostgreSQL.
+    PostgreSQL,
 }
 
 impl DatabaseSystem {
@@ -23,6 +27,8 @@ impl DatabaseSystem {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Oracle => "oracle.db",
+            Self::SqlServer => "microsoft.sql_server",
+            Self::PostgreSQL => "postgresql",
         }
     }
 }
@@ -67,6 +73,16 @@ pub trait DriverAdapter {
     /// indefinitely with bounded backoff; it does not restart the pipeline.
     fn is_retryable(error: &Self::Error) -> bool;
 
+    /// Returns whether a terminal operation failure should pause only this source.
+    ///
+    /// A paused source emits and checkpoints nothing, remains responsive to
+    /// lifecycle control, and resumes only after receiver restart or
+    /// reconfiguration. Use this for deterministic source-local conditions
+    /// whose pipeline-wide failure would unnecessarily stop unrelated sources.
+    fn should_pause_source(_error: &Self::Error) -> bool {
+        false
+    }
+
     /// Replaces failed connection/session state in one bounded, cancellable attempt.
     ///
     /// The controller calls `begin_operation` first, then this method, then
@@ -82,20 +98,32 @@ pub trait DriverAdapter {
 
     /// Validates SQL and cursor metadata before polling starts.
     ///
-    /// Each adapter must apply its dialect's rules before executing any SQL,
+    /// Each adapter must use [`super::SourceQuery`] before executing any SQL,
     /// including during preparation or metadata inspection:
     ///
-    /// - Require one read-only SELECT; reject extra statements and row-locking
+    /// - Require one read-only tabular source; reject extra statements and row-locking
     ///   forms such as `SELECT ... FOR UPDATE`.
-    /// - Verify both cursor binds are real parameters used by the full keyset
-    ///   predicate, which must select only rows strictly after the supplied cursor.
-    /// - Require deterministic ascending timestamp/tie-breaker ordering consistent
-    ///   with the predicate and selected cursor columns.
-    /// - Require present, non-null cursor columns compatible with the UTC timestamp
-    ///   and signed `int64` tie-breaker contract without lossy conversion.
+    /// - In snapshot mode, require no cursor binds or columns; ordering and
+    ///   uniqueness are unnecessary. Return the entire result or an error when
+    ///   row or normalized-byte bounds would truncate it.
+    /// - Validate the mandatory authored keyset predicate and matching final
+    ///   ascending order, using configured cursor roles and typed native binds.
+    /// - Preserve authored null filtering and ordering. Reject any returned null
+    ///   cursor; rows excluded by the query cannot be diagnosed.
+    /// - For keysets, require present, explicitly projected cursor columns compatible with the declared
+    ///   types without rounding, truncation, or signed/unsigned coercion.
+    /// - Scalar keys must be unique across the result, not merely within a page.
+    ///   String keys require binary UTF-8 ordering without case folding, locale
+    ///   collation, or trailing-space equivalence. Reject incompatible collations.
+    /// - Timestamp keys use UTC semantics; preserve precision and normalize
+    ///   timezone-less values in the adapter, never using the host timezone.
     ///
-    /// Reject unsupported or ambiguous forms. [`CompiledQuery::compile`]'s SELECT
-    /// prefix check and a read-only account do not replace this validation.
+    /// Match every [`super::CompiledWatermark`] variant explicitly. An adapter
+    /// may reject unsupported scalar types but must never reinterpret them as
+    /// a timestamp or silently fall back to composite behavior.
+    ///
+    /// Reject unsupported or ambiguous native constructions. Neutral configuration
+    /// checks and a read-only account do not replace the source/result contract.
     /// Source commit ordering, uniqueness, immutability, and retention remain
     /// separate source-data requirements.
     async fn validate_query(
@@ -103,10 +131,17 @@ pub trait DriverAdapter {
         query: &CompiledQuery,
     ) -> Result<Vec<ColumnMetadata>, Self::Error>;
 
-    /// Executes one compiled query strictly after the committed cursor.
+    /// Executes a complete snapshot or a keyset page after the committed cursor.
     ///
-    /// Implementations bind the cursor through named database parameters and
+    /// Snapshot implementations bind no cursor parameters and must return every
+    /// row with `Cursor::Snapshot`. Detect overflow with a bounded extra-row
+    /// probe and return an error instead of a partial result.
+    ///
+    /// Keyset implementations bind the cursor through named database parameters and
     /// return a bounded page whose rows each carry their own cursor.
+    /// Observe one successor cursor before cutting at a row or normalized-byte
+    /// boundary. Reject duplicate/backward positions before returning any prefix.
+    /// The controller checks all returned rows before an encoded-byte split.
     /// Callers must successfully validate this same query with
     /// [`Self::validate_query`] before its first execution. Substitute cursor
     /// values through parameter binding, never SQL string concatenation.
@@ -119,7 +154,7 @@ pub trait DriverAdapter {
     async fn execute(
         &mut self,
         query: &CompiledQuery,
-        cursor: &CompositeCursor,
+        cursor: &Cursor,
     ) -> Result<QueryPage, Self::Error>;
 
     /// Stops the worker and destroys native resources off the pipeline thread.

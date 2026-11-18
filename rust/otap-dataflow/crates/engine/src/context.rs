@@ -12,11 +12,11 @@ use crate::attributes::{
     PipelineAttributeSet, config_map_to_telemetry,
 };
 pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::context_declaration::CompiledContextBindings;
 use crate::entity_context::{current_node_telemetry_handle, node_entity_key};
 use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
+use crate::pdata_context::{CompiledContextBindings, NodeBindings};
 use data_encoding::BASE32_NOPAD;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::telemetry::TelemetryAttribute;
@@ -149,6 +149,8 @@ pub struct PipelineContext {
     listener_group_snapshot: Arc<ListenerGroupSnapshot>,
     /// Compiled context bindings shared by this runtime's nodes.
     compiled_context_bindings: Arc<CompiledContextBindings>,
+    /// Selected immutable codec metadata for node construction, never mutable codec state.
+    codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
 }
 
 /// Registrar that binds generated metric-set registration to an existing entity.
@@ -370,6 +372,7 @@ impl PipelineContext {
             topic_set: None,
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
+            codec_registry: None,
         }
     }
 
@@ -485,6 +488,27 @@ impl PipelineContext {
         Arc::clone(&self.listener_group_snapshot)
     }
 
+    /// Supplies the pipeline-selected registry before constructing any nodes.
+    pub(crate) fn set_codec_registry(
+        &mut self,
+        registry: Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>,
+    ) {
+        self.codec_registry = Some(registry);
+    }
+
+    /// Immutable codec selection for startup plans. Standalone contexts use distribution defaults.
+    pub fn codec_registry(
+        &self,
+    ) -> Result<
+        Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>,
+        otel_arrow_dfe_pdata_codec::RegistryError,
+    > {
+        self.codec_registry.as_ref().map_or_else(
+            otel_arrow_dfe_pdata_codec::CodecRegistry::global,
+            |registry| Ok(Arc::clone(registry)),
+        )
+    }
+
     /// Sets this context's compiled bindings.
     pub fn set_compiled_context_bindings(&mut self, bindings: Arc<CompiledContextBindings>) {
         self.compiled_context_bindings = bindings;
@@ -494,6 +518,21 @@ impl PipelineContext {
     #[must_use]
     pub fn compiled_context_bindings(&self) -> &Arc<CompiledContextBindings> {
         &self.compiled_context_bindings
+    }
+
+    /// Returns the shared runtime context bindings for this context's current node.
+    #[must_use]
+    pub fn node_bindings(&self) -> Option<Arc<NodeBindings>> {
+        self.compiled_context_bindings
+            .node_bindings(&self.pipeline_key(), &self.node_id)
+            .cloned()
+    }
+
+    /// Returns whether this context's current node declared `Arrival`.
+    #[must_use]
+    pub(crate) fn declares_arrival(&self) -> bool {
+        self.compiled_context_bindings
+            .declares_arrival(&self.pipeline_key(), &self.node_id)
     }
 
     /// Returns the pipeline-scoped topic set, if one was injected.
@@ -563,6 +602,19 @@ impl PipelineContext {
             pipeline_context: self,
             entity_key,
         }
+    }
+
+    /// Returns a registrar for metric sets scoped by an additional `topic` attribute.
+    #[must_use]
+    pub fn metric_set_registrar_with_topic(
+        &self,
+        topic: Cow<'static, str>,
+    ) -> EntityMetricSetRegistrar<'_> {
+        let entity_key = self.register_topic_entity(topic);
+        if let Some(telemetry) = current_node_telemetry_handle() {
+            telemetry.track_entity(entity_key);
+        }
+        self.metric_set_registrar_for_entity(entity_key)
     }
 
     /// Registers an entity and tracks it for cleanup with the current node, if present.
@@ -637,54 +689,6 @@ impl PipelineContext {
                     topic,
                 })
         }
-    }
-
-    /// Registers a metric set for the current node entity, scoped by an additional `topic` attribute.
-    ///
-    /// This is used by topic-aware nodes so their metric series can be filtered by `topic`.
-    #[must_use]
-    pub fn register_metrics_with_topic<T: MetricSetHandler + Default + Debug + Send + Sync>(
-        &self,
-        topic: Cow<'static, str>,
-    ) -> MetricSet<T> {
-        let entity_key = self.register_topic_entity(topic);
-
-        let metrics = self
-            .controller_context
-            .telemetry_registry_handle
-            .register_metric_set_for_entity::<T>(entity_key);
-
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-            telemetry.track_entity(entity_key);
-        }
-
-        metrics
-    }
-
-    /// Registers a measurement metric set for the current node entity, scoped by an additional `topic` attribute.
-    ///
-    /// This is used by topic-aware nodes so their measurement metric series can be filtered by `topic`.
-    #[must_use]
-    pub fn register_measurement_metrics_with_topic<
-        T: MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        topic: Cow<'static, str>,
-    ) -> MeasurementMetricSet<T> {
-        let entity_key = self.register_topic_entity(topic);
-
-        let metrics = self
-            .controller_context
-            .telemetry_registry_handle
-            .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key);
-
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-            telemetry.track_entity(entity_key);
-        }
-
-        metrics
     }
 
     /// Registers the pipeline entity for this context.
@@ -879,6 +883,7 @@ impl PipelineContext {
             topic_set: self.topic_set.clone(),
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
+            codec_registry: self.codec_registry.clone(),
         }
     }
 }
@@ -1288,7 +1293,7 @@ mod tests {
     }
 
     /// Scenario: a node context is created from a pipeline context.
-    /// Guarantees: both contexts share the same compiled binding snapshot.
+    /// Guarantees: both contexts share the compiled binding snapshot and selected codec registry.
     #[test]
     fn pipeline_context_preserves_compiled_policy_across_node_context() {
         let resolved = otel_arrow_dfe_config::engine::ResolvedOtelDataflowSpec {
@@ -1304,6 +1309,9 @@ mod tests {
         let mut pipeline =
             controller.pipeline_context_with("group".into(), "pipeline".into(), 0, 1, 0);
         pipeline.set_compiled_context_bindings(Arc::clone(&bindings));
+        let registry =
+            Arc::new((*otel_arrow_dfe_pdata_codec::CodecRegistry::global().unwrap()).clone());
+        pipeline.set_codec_registry(Arc::clone(&registry));
 
         let node = pipeline.with_node_context(
             "node".into(),
@@ -1313,6 +1321,7 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(node.compiled_context_bindings(), &bindings));
+        assert!(Arc::ptr_eq(&node.codec_registry().unwrap(), &registry));
     }
 
     fn pipeline_ctx_with_custom_attrs(
@@ -1450,19 +1459,18 @@ mod tests {
         );
     }
 
-    /// Scenario: a node registers a measurement metric set with a topic dimension.
+    /// Scenario: a node registers a measurement metric set through a topic registrar.
     /// Guarantees: the registered measurement set links to the topic entity, preserving
     /// topic, node, and custom identity attributes when configured, and omitting empty custom attributes when not.
     #[test]
-    fn register_measurement_metrics_with_topic_links_entity_with_and_without_custom_attrs() {
+    fn topic_metric_registrar_links_entity_with_and_without_custom_attrs() {
         use crate::flow_metrics::FlowInputMessageMetrics;
 
         // Without custom attributes
         let registry = TelemetryRegistryHandle::new();
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let metrics = ctx.register_measurement_metrics_with_topic::<FlowInputMessageMetrics>(
-            Cow::Borrowed("test-topic"),
-        );
+        let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
+        let metrics = FlowInputMessageMetrics::register(&registrar);
         let key = metrics.entity_key();
         let (schema, rendered) = registry
             .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
@@ -1485,9 +1493,8 @@ mod tests {
             TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
         );
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let metrics = ctx.register_measurement_metrics_with_topic::<FlowInputMessageMetrics>(
-            Cow::Borrowed("test-topic"),
-        );
+        let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
+        let metrics = FlowInputMessageMetrics::register(&registrar);
         let key = metrics.entity_key();
         let (schema, rendered) = registry
             .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))

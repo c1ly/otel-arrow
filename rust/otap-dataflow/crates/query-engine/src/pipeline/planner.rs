@@ -16,6 +16,7 @@ use otel_arrow_contrib_data_engine_expressions::{
     ScalarExpression, SetTransformExpression, SourceScalarExpression, StaticScalarExpression,
     StringValue, TransformExpression, ValueAccessor,
 };
+use otel_arrow_dfe_engine::pdata_context::NodeBindings;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::transform::{
     AttributesTransform, DeleteTransform, RenameTransform,
@@ -33,23 +34,144 @@ use crate::pipeline::assign::{AssignPipelineStage, Assignment};
 use crate::pipeline::attributes::AttributeTransformPipelineStage;
 use crate::pipeline::conditional::{ConditionalPipelineStage, ConditionalPipelineStageBranch};
 use crate::pipeline::expr::planner::ExprPlanner;
+use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{ChildRecordKind, DataScope, RecordScope, ScopedExpr};
 use crate::pipeline::filter::FilterPipelineStage;
 use crate::pipeline::fork::{ForkPipelineStage, ForkPipelineStageBranch};
 use crate::pipeline::routing::RouteToPipelineStage;
+use crate::pipeline::scale_metric::ScaleMetricPipelineStage;
 use crate::pipeline::{BoxedPipelineStage, PipelineStage};
+use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
+
+/// Which signal types may flow through the current pipeline context.
+#[derive(Clone, Debug)]
+pub enum SignalContext {
+    /// All three signal types
+    All,
+
+    /// Exactly one signal type
+    Single(SignalKind),
+}
+
+impl SignalContext {
+    /// Infer the signal context from a [`PipelineExpression`] by inspecting its
+    /// query source keyword.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query does not start with a recognized source keyword.
+    ///
+    /// TODO: this needs to be reworked because it doesn't handle if the program is
+    /// non-OPL/KQL or starts with a comment / whitespace. Eventually we should add
+    /// the source into the AST.
+    pub fn try_infer(pipeline_def: &PipelineExpression) -> Result<Self> {
+        let query = pipeline_def.get_query();
+        let trimmed = query.trim_start();
+        let source = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || c == '|')
+            .next()
+            .unwrap_or("");
+        match source {
+            "logs" => Ok(Self::Single(SignalKind::Logs)),
+            "traces" => Ok(Self::Single(SignalKind::Traces)),
+            "metrics" => Ok(Self::Single(SignalKind::Metrics(MetricTypeContext::All))),
+            "signals" => Ok(Self::All),
+            "gauges" => Ok(Self::Single(SignalKind::Metrics(
+                MetricTypeContext::Single(MetricType::Gauge),
+            ))),
+            "sums" => Ok(Self::Single(SignalKind::Metrics(
+                MetricTypeContext::Single(MetricType::Sum),
+            ))),
+            "histograms" => Ok(Self::Single(SignalKind::Metrics(
+                MetricTypeContext::Single(MetricType::Histogram),
+            ))),
+            "exponential_histograms" => Ok(Self::Single(SignalKind::Metrics(
+                MetricTypeContext::Single(MetricType::ExponentialHistogram),
+            ))),
+            "summaries" => Ok(Self::Single(SignalKind::Metrics(
+                MetricTypeContext::Single(MetricType::Summary),
+            ))),
+            _ => Err(Error::InvalidPipelineError {
+                cause: format!(
+                    "could not determine signal type from query source '{source}'; \
+                     expected one of: logs, metrics, traces, signals, gauges, \
+                     sums, histograms, exponential_histograms, summaries"
+                ),
+                query_location: None,
+            }),
+        }
+    }
+}
+
+/// Identifies which signal type a pipeline is scoped to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalKind {
+    /// Log records
+    Logs,
+    /// Metric records, optionally narrowed to a specific metric type
+    Metrics(MetricTypeContext),
+    /// Trace span records
+    Traces,
+}
+
+/// Which concrete metric types may flow through a metrics pipeline.
+///
+/// This context is also used to derive `DataPointContext` when entering a nested
+/// `apply data_points { ... }` pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricTypeContext {
+    /// All metric types (gauges, sums, histograms, exponential histograms, summaries)
+    All,
+    /// A single concrete metric type
+    Single(MetricType),
+}
+
+/// Which metric data point types may flow through a data_points pipeline.
+#[derive(Clone, Debug)]
+pub enum DataPointContext {
+    /// All four data point types.
+    All,
+
+    /// A single data point type (narrowed by metric type source or smart cast).
+    Single(MetricDataPointType),
+}
+
+impl From<&MetricTypeContext> for DataPointContext {
+    fn from(ctx: &MetricTypeContext) -> Self {
+        match ctx {
+            MetricTypeContext::All => Self::All,
+            MetricTypeContext::Single(mt) => Self::Single(match mt {
+                MetricType::Gauge | MetricType::Sum => MetricDataPointType::NumberDataPoint,
+                MetricType::Histogram => MetricDataPointType::HistogramDataPoint,
+                MetricType::ExponentialHistogram => {
+                    MetricDataPointType::ExponentialHistogramDataPoint
+                }
+                MetricType::Summary => MetricDataPointType::SummaryDataPoint,
+                // Empty is not a concrete type -- treat as all
+                MetricType::Empty => return Self::All,
+            }),
+        }
+    }
+}
 
 /// Identifier for what will be treated as a record in the pipeline that is being planned.
 ///
 /// Typically this is used in cases where we plan a nested pipeline on some child element
 /// via an expression like `apply attributes { ... }` or `apply data_points { ... }`
+///
+/// Carries context about which signal types or data point types are valid, enabling
+/// field validation during planning.
+///
+/// Note: this is distinct from `RecordScope` which is a runtime concept that identify which
+/// batch an expression is evaluated against. `RecordType` is a planning concept that carries
+/// validation context.
 #[derive(Clone, Debug)]
 pub enum RecordType {
-    /// Logs, Metrics, Traces
-    Signal,
+    /// Logs, Metrics, Traces -- with context about which signal types are valid
+    Signal(SignalContext),
 
-    /// A repeated, child field such as metric data points
-    Child(ChildRecordKind),
+    /// Metric data points, with context about which data point types are valid
+    DataPoint(DataPointContext),
 
     /// Attributes treated as elements of the stream
     Attributes,
@@ -61,7 +183,15 @@ impl RecordType {
     }
 
     pub fn is_data_point(&self) -> bool {
-        matches!(self, Self::Child(ChildRecordKind::DataPoint))
+        matches!(self, Self::DataPoint(_))
+    }
+
+    /// Returns a reference to the signal context, if this is a Signal record type.
+    pub fn signal_context(&self) -> Option<&SignalContext> {
+        match self {
+            Self::Signal(ctx) => Some(ctx),
+            _ => None,
+        }
     }
 }
 
@@ -71,25 +201,25 @@ impl RecordType {
 /// - Which operations can be handled by DataFusion stages
 /// - Which operations need custom stages (e.g., cross-table filters)
 /// - Optimizing by group operations into efficient stages
-pub struct PipelinePlanner {
+pub struct PipelinePlanner<'a> {
     /// Whether to consider  attribute keys case sensitive in filtering pipeline stages
     filter_attribute_keys_case_sensitive: bool,
 
     /// Which type within the OTel type hierarchy will be treated as the root record for
     /// the pipeline that is being planned.
     record_type: RecordType,
+
+    /// Context bindings associated with the DFE component invoking the pipeline being planned
+    /// by this instance of the planner.
+    node_bindings: &'a NodeBindings,
 }
 
-impl PipelinePlanner {
-    /// creates a new instance of `PipelinePlanner`
-    pub const fn new() -> Self {
-        Self::new_with_record_type(RecordType::Signal)
-    }
-
-    pub const fn new_with_record_type(record_type: RecordType) -> Self {
+impl<'a> PipelinePlanner<'a> {
+    pub const fn new(record_type: RecordType, node_bindings: &'a NodeBindings) -> Self {
         Self {
             filter_attribute_keys_case_sensitive: true,
             record_type,
+            node_bindings,
         }
     }
 
@@ -171,10 +301,10 @@ impl PipelinePlanner {
         }
     }
 
-    fn collect_consecutive_sets<'a>(
-        data_exprs: &'a [DataExpression],
-        first_set: &'a SetTransformExpression,
-    ) -> Vec<&'a SetTransformExpression> {
+    fn collect_consecutive_sets<'args>(
+        data_exprs: &'args [DataExpression],
+        first_set: &'args SetTransformExpression,
+    ) -> Vec<&'args SetTransformExpression> {
         let mut set_exprs = vec![first_set];
 
         for expr in &data_exprs[1..] {
@@ -259,6 +389,12 @@ impl PipelinePlanner {
                 TransformExpression::Set(set_expr) => {
                     self.plan_sets(&[set_expr], functions, session_ctx, otap_batch)
                 }
+                TransformExpression::Scale(scale_expr) => {
+                    Ok(vec![Box::new(ScaleMetricPipelineStage::new(
+                        scale_expr.get_multiplier(),
+                        scale_expr.get_unit().map(ToOwned::to_owned),
+                    ))])
+                }
                 other => Err(Error::NotYetSupportedError {
                     message: format!(
                         "transform expression not yet supported {}",
@@ -300,11 +436,23 @@ impl PipelinePlanner {
                     let expr_planner = ExprPlanner::new(
                         self.filter_attribute_keys_case_sensitive,
                         self.record_type.clone(),
+                        self.node_bindings,
                     );
                     let mut default_branch = None;
                     let mut pipeline_branches = vec![];
                     for (i, branch) in branch_expr.get_branches().iter().enumerate() {
-                        let pipeline_stages = self.plan_data_exprs(
+                        // Try to narrow the signal context based on the branch
+                        // condition (smart-cast). For example, if the condition is
+                        // `is Log`, the inner pipeline uses SignalContext::Single(Logs).
+                        let narrowed_record_type = match branch.get_condition() {
+                            Some(condition) => self.try_narrow_record_type(condition),
+                            None => self.record_type.clone(),
+                        };
+                        let branch_planner = Self::new(narrowed_record_type, self.node_bindings)
+                            .with_filter_attribute_keys_case_sensitive(
+                                self.filter_attribute_keys_case_sensitive,
+                            );
+                        let pipeline_stages = branch_planner.plan_data_exprs(
                             branch.get_expressions(),
                             functions,
                             session_ctx,
@@ -361,6 +509,7 @@ impl PipelinePlanner {
         let planner = ExprPlanner::new(
             self.filter_attribute_keys_case_sensitive,
             self.record_type.clone(),
+            self.node_bindings,
         );
 
         let scoped_op = planner.plan_logical(logical_expr, functions)?;
@@ -494,8 +643,8 @@ impl PipelinePlanner {
 
         let record_scope =
             match self.record_type {
-                RecordType::Signal => RecordScope::Signal,
-                RecordType::Child(child) => RecordScope::Child(child),
+                RecordType::Signal(_) => RecordScope::Signal,
+                RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
                 RecordType::Attributes => return Err(Error::InvalidPipelineError {
                     cause:
                         "rename operation not supported on nested pipeline applied to attributes"
@@ -609,8 +758,8 @@ impl PipelinePlanner {
         let mut pipeline_stages: Vec<Box<dyn PipelineStage>> = vec![];
 
         let record_scope = match self.record_type {
-            RecordType::Signal => RecordScope::Signal,
-            RecordType::Child(child) => RecordScope::Child(child),
+            RecordType::Signal(_) => RecordScope::Signal,
+            RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
             RecordType::Attributes => return Err(Error::InvalidPipelineError {
                 cause:
                     "remove attributes operation not supported on nested pipeline applied to attributes"
@@ -671,6 +820,7 @@ impl PipelinePlanner {
         let scoped_planner = ExprPlanner::new(
             self.filter_attribute_keys_case_sensitive,
             self.record_type.clone(),
+            self.node_bindings,
         );
 
         // TODO - currently the logic for coalescing multiple assignments isn't as intelligent
@@ -916,8 +1066,8 @@ impl PipelinePlanner {
                     }
 
                     let record_scope = match &self.record_type {
-                        RecordType::Child(child) => RecordScope::Child(*child),
-                        RecordType::Signal => RecordScope::Signal,
+                        RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
+                        RecordType::Signal(_) => RecordScope::Signal,
                         RecordType::Attributes => {
                             return Err(Error::InvalidPipelineError {
                                 cause: "Cannot apply nested pipelines to field of attributes"
@@ -937,10 +1087,18 @@ impl PipelinePlanner {
 
                     let nested_pipeline_record_type = match apply_source {
                         ApplySource::Attributes(_) => RecordType::Attributes,
-                        ApplySource::DataPoints => RecordType::Child(ChildRecordKind::DataPoint),
+                        ApplySource::DataPoints => {
+                            let dp_ctx = match &self.record_type {
+                                RecordType::Signal(SignalContext::Single(SignalKind::Metrics(
+                                    mt_ctx,
+                                ))) => mt_ctx.into(),
+                                _ => DataPointContext::All,
+                            };
+                            RecordType::DataPoint(dp_ctx)
+                        }
                     };
 
-                    let planner = Self::new_with_record_type(nested_pipeline_record_type);
+                    let planner = Self::new(nested_pipeline_record_type, self.node_bindings);
 
                     let child_pipeline = planner.plan_data_exprs(
                         &inner_pipeline_data_exprs,
@@ -995,6 +1153,49 @@ impl PipelinePlanner {
         }
 
         Ok(results)
+    }
+
+    /// Attempt to narrow the record type based on a branch condition (smart-cast).
+    ///
+    /// If the condition is a type check like `is Log`, `is Metric`, `is Span`, or a
+    /// metric subtype check like `is Gauge`, the returned `RecordType` will carry a
+    /// narrowed `SignalContext`. Otherwise returns the current record type unchanged.
+    fn try_narrow_record_type(&self, condition: &LogicalExpression) -> RecordType {
+        if let LogicalExpression::EqualTo(eq) = condition
+            && let (
+                ScalarExpression::GetRecordType(_),
+                ScalarExpression::Static(StaticScalarExpression::String(typename)),
+            ) = (eq.get_left(), eq.get_right())
+        {
+            let narrowed = match typename.get_value() {
+                "Log" => Some(SignalContext::Single(SignalKind::Logs)),
+                "Metric" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::All,
+                ))),
+                "Span" => Some(SignalContext::Single(SignalKind::Traces)),
+                // Metric subtypes narrow to both the signal and metric type
+                "Gauge" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::Single(MetricType::Gauge),
+                ))),
+                "Sum" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::Single(MetricType::Sum),
+                ))),
+                "Histogram" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::Single(MetricType::Histogram),
+                ))),
+                "ExponentialHistogram" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::Single(MetricType::ExponentialHistogram),
+                ))),
+                "Summary" => Some(SignalContext::Single(SignalKind::Metrics(
+                    MetricTypeContext::Single(MetricType::Summary),
+                ))),
+                _ => None,
+            };
+            if let Some(signal_ctx) = narrowed {
+                return RecordType::Signal(signal_ctx);
+            }
+        }
+        self.record_type.clone()
     }
 }
 
@@ -1143,22 +1344,27 @@ impl ColumnAccessor {
             });
         };
 
-        if let RecordType::Child(child_kind) = record_type {
-            return Err(Error::NotYetSupportedError {
-                message: format!(
-                    "parent struct {struct_column_name} access not yet supported for {child_kind:?}"
-                ),
-            });
-        }
-
         match struct_selector {
             ScalarExpression::Static(StaticScalarExpression::String(struct_field)) => {
                 match struct_field.get_value() {
-                    ATTRIBUTES_FIELD_NAME => Self::try_from_attrs_key(
-                        AttributesIdentifier::NonRecord(attrs_payload_type),
-                        &selectors[2..],
-                    ),
+                    ATTRIBUTES_FIELD_NAME => {
+                        // Data point expressions can read parent (resource/scope) attributes;
+                        // the join module handles the two-hop alignment lazily.
+                        Self::try_from_attrs_key(
+                            AttributesIdentifier::NonRecord(attrs_payload_type),
+                            &selectors[2..],
+                        )
+                    }
                     struct_field => {
+                        // Struct fields like resource.name or scope.version live on the root
+                        // record batch and are not yet supported for data point expressions.
+                        if let RecordType::DataPoint(_) = record_type {
+                            return Err(Error::NotYetSupportedError {
+                                message: format!(
+                                    "parent struct field {struct_column_name}.{struct_field} access not yet supported for data points"
+                                ),
+                            });
+                        }
                         if let Some(extra_selector) = selectors.get(2) {
                             return Err(Error::InvalidPipelineError {
                                 cause: format!(
@@ -1197,8 +1403,10 @@ impl ColumnAccessor {
                 match column_name {
                     ATTRIBUTES_FIELD_NAME => {
                         let record_scope = match record_type {
-                            RecordType::Signal => RecordScope::Signal,
-                            RecordType::Child(child) => RecordScope::Child(*child),
+                            RecordType::Signal(_) => RecordScope::Signal,
+                            RecordType::DataPoint(_) => {
+                                RecordScope::Child(ChildRecordKind::DataPoint)
+                            }
                             RecordType::Attributes => {
                                 return Err(Error::InvalidPipelineError {
                                     cause: format!("{column_name} is not a field on attributes"),
@@ -1261,11 +1469,25 @@ pub enum AttributesIdentifier {
 
 #[cfg(test)]
 mod test {
+    use std::sync::LazyLock;
+
     use otel_arrow_contrib_data_engine_kql_parser::Parser;
-    use otel_arrow_dfe_pdata::{OtapArrowRecords, otap::Logs};
+    use otel_arrow_dfe_engine::pdata_context::NodeBindings;
+    use otel_arrow_dfe_pdata::{OtapArrowRecords, otap::Logs, otlp::metrics::MetricType};
     use otel_arrow_dfe_query_engine_languages::opl::parser::OplParser;
 
-    use crate::pipeline::{Pipeline, planner::PipelinePlanner};
+    use crate::pipeline::{MetricTypeContext, Pipeline, planner::PipelinePlanner};
+
+    use super::{RecordType, SignalContext, SignalKind};
+
+    /// Create a planner for log signal pipelines (used in tests).
+    fn logs_planner() -> PipelinePlanner<'static> {
+        static DEFAULT_NODE_BINDINGS: LazyLock<NodeBindings> = LazyLock::new(NodeBindings::default);
+        PipelinePlanner::new(
+            RecordType::Signal(SignalContext::Single(SignalKind::Logs)),
+            &DEFAULT_NODE_BINDINGS,
+        )
+    }
 
     #[test]
     fn test_combines_set_expressions_for_root() {
@@ -1273,7 +1495,7 @@ mod test {
             OplParser::parse("logs | set severity_number = 5 | set severity_text = \"INFO\"")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1290,7 +1512,7 @@ mod test {
             OplParser::parse("logs | set attributes[\"x\"] = 5 | set attributes[\"y\"] = 6")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1307,7 +1529,7 @@ mod test {
             OplParser::parse("logs | set attributes[\"x\"] = 5 | set attributes[\"x\"] = 6")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1324,7 +1546,7 @@ mod test {
             OplParser::parse("logs | set severity_text=\"INFO\" | set severity_text=\"ERROR\"")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1341,7 +1563,7 @@ mod test {
             OplParser::parse("logs | set severity_text=\"INFO\" | set event_name=severity_text")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1358,7 +1580,7 @@ mod test {
             OplParser::parse("logs | set severity_text=\"INFO\" | set event_name=event_name")
                 .unwrap()
                 .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1376,7 +1598,7 @@ mod test {
         )
         .unwrap()
         .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1395,7 +1617,7 @@ mod test {
         )
         .unwrap()
         .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1413,7 +1635,7 @@ mod test {
         )
         .unwrap()
         .pipeline;
-        let planner = PipelinePlanner::new();
+        let planner = logs_planner();
         let stages = planner
             .plan_stages(
                 &pipeline_expr,
@@ -1422,5 +1644,234 @@ mod test {
             )
             .unwrap();
         assert_eq!(stages.len(), 2)
+    }
+
+    // -- Field validation tests --
+
+    /// Helper to assert that a query fails planning with an expected substring in the error
+    fn assert_planning_error_contains(query: &str, signal: SignalKind, expected_substr: &str) {
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let node_bindings = NodeBindings::default();
+        let planner = PipelinePlanner::new(
+            RecordType::Signal(SignalContext::Single(signal)),
+            &node_bindings,
+        );
+        let result = planner.plan_stages(
+            &pipeline_expr,
+            &Pipeline::create_session_context(),
+            &OtapArrowRecords::Logs(Logs::default()),
+        );
+        match result {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains(expected_substr),
+                    "Expected error containing '{expected_substr}', got: {msg}"
+                );
+            }
+            Ok(_) => panic!("Expected planning error for query: {query}"),
+        }
+    }
+
+    /// Helper to assert that a query succeeds during planning
+    fn assert_planning_ok(query: &str, signal: SignalKind) {
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let node_bindings = NodeBindings::default();
+        let planner = PipelinePlanner::new(
+            RecordType::Signal(SignalContext::Single(signal)),
+            &node_bindings,
+        );
+        let _stages = planner
+            .plan_stages(
+                &pipeline_expr,
+                &Pipeline::create_session_context(),
+                &OtapArrowRecords::Logs(Logs::default()),
+            )
+            .unwrap_or_else(|e| panic!("Expected planning to succeed for '{query}', got: {e}"));
+    }
+
+    /// Scenario: a logs-only field used in a metrics pipeline should be rejected.
+    /// Guarantees: the planner rejects `severity_number` when the signal context is metrics.
+    #[test]
+    fn test_rejects_logs_field_in_metrics_pipeline() {
+        assert_planning_error_contains(
+            "metrics | where severity_number > 0",
+            SignalKind::Metrics(MetricTypeContext::All),
+            "unknown field severity_number for signal type",
+        );
+    }
+
+    /// Scenario: a metrics-only field used in a logs pipeline should be rejected.
+    /// Guarantees: the planner rejects `description` when the signal context is logs.
+    #[test]
+    fn test_rejects_metrics_field_in_logs_pipeline() {
+        assert_planning_error_contains(
+            "logs | where description == \"x\"",
+            SignalKind::Logs,
+            "unknown field description for signal type",
+        );
+    }
+
+    /// Scenario: a traces-only field used in a metrics pipeline should be rejected.
+    /// Guarantees: the planner rejects `trace_state` when the signal context is metrics.
+    #[test]
+    fn test_rejects_traces_field_in_metrics_pipeline() {
+        assert_planning_error_contains(
+            "metrics | where trace_state == \"x\"",
+            SignalKind::Metrics(MetricTypeContext::All),
+            "unknown field trace_state for signal type",
+        );
+    }
+
+    /// Scenario: a signal-specific field used in a mixed signals pipeline is rejected.
+    /// Guarantees: the planner uses intersection semantics and rejects `severity_number`
+    /// when the signal context is All (mixed).
+    #[test]
+    fn test_rejects_non_common_field_in_signals_pipeline() {
+        assert_planning_error_with_context(
+            "signals | where severity_number > 0",
+            SignalContext::All,
+            "unknown field severity_number for signal type",
+        );
+    }
+
+    /// Scenario: a field common to all signals should be accepted in any context.
+    /// Guarantees: `schema_url` is accepted in logs, metrics, traces, and signals pipelines.
+    #[test]
+    fn test_accepts_common_field_in_all_contexts() {
+        assert_planning_ok("logs | where schema_url == \"x\"", SignalKind::Logs);
+        assert_planning_ok(
+            "metrics | where schema_url == \"x\"",
+            SignalKind::Metrics(MetricTypeContext::All),
+        );
+        assert_planning_ok("traces | where schema_url == \"x\"", SignalKind::Traces);
+    }
+
+    /// Helper to assert that a query succeeds during planning with a given signal context.
+    fn assert_planning_ok_with_context(query: &str, context: SignalContext) {
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let node_bindings = NodeBindings::default();
+        let planner = PipelinePlanner::new(RecordType::Signal(context), &node_bindings);
+        let result = planner.plan_stages(
+            &pipeline_expr,
+            &Pipeline::create_session_context(),
+            &OtapArrowRecords::Logs(Logs::default()),
+        );
+        match result {
+            Ok(_) => {}
+            Err(e) => panic!("Expected planning to succeed for '{query}', got: {e}"),
+        }
+    }
+
+    /// Scenario: smart-cast narrows signal context inside `if (is Log) { ... }`.
+    /// Guarantees: `severity_number` is accepted inside a branch guarded by `is Log`,
+    /// even when the outer pipeline is `signals`.
+    #[test]
+    fn test_smart_cast_narrows_signal_context() {
+        assert_planning_ok_with_context(
+            "signals | if (is Log) { where severity_number > 0 }",
+            SignalContext::All,
+        );
+    }
+
+    /// Scenario: smart-cast for metrics should allow metric-only fields inside the branch.
+    /// Guarantees: `aggregation_temporality` is accepted inside `if (is Metric) { ... }`.
+    #[test]
+    fn test_smart_cast_metrics_allows_metric_fields() {
+        assert_planning_ok_with_context(
+            "signals | if (is Metric) { where aggregation_temporality > 0 }",
+            SignalContext::All,
+        );
+    }
+
+    /// Helper to assert that a query fails planning with a given signal context.
+    fn assert_planning_error_with_context(
+        query: &str,
+        context: SignalContext,
+        expected_substr: &str,
+    ) {
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let node_bindings = NodeBindings::default();
+        let planner = PipelinePlanner::new(RecordType::Signal(context), &node_bindings);
+        let result = planner.plan_stages(
+            &pipeline_expr,
+            &Pipeline::create_session_context(),
+            &OtapArrowRecords::Logs(Logs::default()),
+        );
+        match result {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains(expected_substr),
+                    "Expected error containing '{expected_substr}', got: {msg}"
+                );
+            }
+            Ok(_) => panic!("Expected planning error for query: {query}"),
+        }
+    }
+
+    /// Scenario: smart-cast should still reject fields invalid for the narrowed type.
+    /// Guarantees: `severity_number` is rejected inside `if (is Metric) { ... }`.
+    #[test]
+    fn test_smart_cast_still_rejects_invalid_fields() {
+        assert_planning_error_with_context(
+            "signals | if (is Metric) { where severity_number > 0 }",
+            SignalContext::All,
+            "unknown field severity_number for signal type",
+        );
+    }
+
+    /// Scenario: `name` is valid for both metrics and traces but not logs.
+    /// Guarantees: `name` is accepted in metrics and traces, rejected in logs.
+    #[test]
+    fn test_name_field_valid_for_metrics_and_traces() {
+        assert_planning_ok(
+            "metrics | where name == \"x\"",
+            SignalKind::Metrics(MetricTypeContext::All),
+        );
+        assert_planning_ok("traces | where name == \"x\"", SignalKind::Traces);
+        assert_planning_error_contains(
+            "logs | where name == \"x\"",
+            SignalKind::Logs,
+            "unknown field name for signal type",
+        );
+    }
+
+    /// Scenario: invalid metric data point field names are rejected
+    #[test]
+    fn test_data_point_field_name_validation() {
+        let query = "metrics | apply data_points {
+            where max > 0
+        }";
+        assert_planning_error_contains(
+            query,
+            SignalKind::Metrics(MetricTypeContext::All),
+            "unknown field max for data point type",
+        );
+
+        let query = "histograms | apply data_points {
+            where max > 0
+        }";
+        assert_planning_ok(
+            query,
+            SignalKind::Metrics(MetricTypeContext::Single(MetricType::Histogram)),
+        );
+    }
+
+    /// Scenario: automatic signal context inference from the OPL query source.
+    /// Guarantees: `Pipeline::try_new()` auto-infers logs signal context from query
+    /// source and accepts logs-only fields without explicit signal context.
+    #[tokio::test]
+    async fn test_auto_inference_from_query_source() {
+        let pipeline_expr = OplParser::parse("logs | where severity_number > 0")
+            .unwrap()
+            .pipeline;
+        // Pipeline::try_new() should auto-infer SignalContext::Single(Logs) from the
+        // "logs" source keyword, so planning should succeed for logs-only fields.
+        let otap_batch = OtapArrowRecords::Logs(Logs::default());
+        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+        // This would fail if auto-inference didn't work, since severity_number
+        // is logs-only and the default context would be All.
+        let _ = pipeline.execute(otap_batch).await.unwrap();
     }
 }

@@ -203,10 +203,14 @@ header_propagation:
 | --- | --- |
 | `all_captured` | Propagate all captured headers. |
 | `none` | Propagate nothing by default (default). |
-| `named` | Unqualified entries select captured headers by stored name. Qualified `composite:member` entries select the member's primitive transport header and apply its conditions. |
+| `named` | Select stored headers or qualified composite members. |
 
 When `none` is used, only headers explicitly matched by an override
 with `action: propagate` are included on egress.
+
+Unqualified `named` entries select captured headers by stored name. Qualified
+`composite:member` entries select a receiver-materialized transport-header,
+constant, or randomness member when the enclosing composite is present.
 
 Example of the `named` selector:
 
@@ -220,24 +224,13 @@ header_propagation:
         - x-request-id
 ```
 
-#### Conditional Composite Members
+#### Composite Members
 
-A named selector can refer to a transport-header member of a composite context
-entry using `composite:member` syntax:
+A named selector can refer to a transport-header, constant, or randomness
+member of a composite context entry using `composite:member` syntax:
 
 ```yaml
 policies:
-  context:
-    entries:
-      product_user:
-        - type: authorized_identity
-          name: customer_id
-        - type: transport_header
-          name: workspace
-          store_as: workspace_id
-        - type: transport_header_match
-          name: environment
-          value: production
   transport_headers:
     header_capture:
       headers:
@@ -251,17 +244,31 @@ policies:
           type: named
           named: [product_user:workspace_id]
         name: stored_name
+
+  context:
+    entries:
+      product_user:
+        - type: authorized_identity
+          name: customer_id
+        - type: transport_header
+          name: workspace
+          store_as: workspace_id
+
+        # Require environment, referring to "x-environment" to be
+        # equal to "production".
+        - type: transport_header_match
+          name: environment
+          value: production
 ```
 
-The composite header binding is active when the selected transport-header
-member exists and every `transport_header_match` condition has at least one
-matching captured value. Other value-bearing members, such as `customer_id`
-above, are not evaluated by transport-header propagation. Whole-composite
-presence and other composite consumers are separate features.
+The `transport_header_match` entry type supports exact-value matching
+over transport headers.
 
-The selected member's primitive source and every condition header must have a
-matching `header_capture` rule. In the example, `x-workspace` is stored as
-`workspace` and `x-environment` is stored as `environment`.
+Composite entry bindings (e.g., `product_user:workspace`) are valid only
+when every value-bearing member is present and all conditional entries match
+(i.e., when `environment=production`). The composite is materialized at the
+receiver boundary, and exporters read that snapshot rather than re-evaluating
+conditions after in-pipeline source changes.
 
 Matching has these semantics:
 
@@ -270,32 +277,39 @@ Matching has these semantics:
 - When a condition header has duplicate values, any exact match satisfies that
   condition.
 - Every condition must be satisfied.
+- Constant and randomness members can be selected for propagation.
+- Authorized-identity members cannot be propagated as transport headers.
 - A qualified composite selector must not resolve to a primitive source also
   selected by another qualified or unqualified entry.
 - Repeated unqualified selectors, including ASCII case variants, are accepted
   as equivalent.
 
-Overrides retain precedence over the default selector. An override that selects
-the primitive `workspace` header can propagate it independently even when
-`product_user` conditions do not match.
+Primitive-header overrides retain precedence over the default selector. An
+override that selects the primitive `workspace` header can propagate it
+independently even when `product_user` conditions do not match. Legacy
+overrides do not match qualified constant or randomness members.
 
 ### Name Strategy
 
 | Value | Behavior |
 | --- | --- |
-| `preserve` | Use original wire name (default). |
-| `stored_name` | Use the stored header name for unqualified selectors or the selected composite member name for qualified selectors. |
+| `preserve` | Use the original wire name when available (default). |
+| `stored_name` | Use the stored or selected member name. |
 
 For example, if a header was captured from `X-Tenant-Id` and stored
 as `tenant_id`, then `preserve` emits `X-Tenant-Id` on egress while
 `stored_name` emits `tenant_id`. In the conditional composite example above,
 the primitive `workspace` header is emitted as the selected member name
-`workspace_id`; using `preserve` instead would retain its original wire name.
+`workspace_id`. When no original wire name exists, `preserve` also uses the
+configured member name. Otherwise, it retains the original wire name.
 
 ### Overrides
 
-Each override targets specific headers by their stored name and can
-force a different action or name strategy than the default.
+Each override targets captured primitive transport headers by their stored name
+and can force a different action or name strategy than the default. Overrides
+do not match qualified composite references or the configured output names of
+constant and randomness members. Control generated members through the default
+qualified selector and action.
 
 - `match.stored_names` (required): match headers whose stored name
   appears in this list (case-insensitive). Their configured spelling
@@ -307,9 +321,9 @@ force a different action or name strategy than the default.
 - `on_error` (optional): override error action for matched headers.
   Inherits from `default.on_error` when omitted.
 
-Overrides are evaluated before the default selector. If a header
-matches an override, the override's action is used and the default
-selector is not consulted.
+Overrides are evaluated before the default selector for captured primitive
+headers. If a primitive header matches an override, the override's action is
+used and the default selector is not consulted.
 
 ## Examples
 

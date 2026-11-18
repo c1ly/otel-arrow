@@ -30,17 +30,17 @@ A concrete vendor receiver supplies the adapter and registers the node.
 | Database contracts | Configuration validation, query plans, adapter interfaces, row/cursor/page types, and size-accounting helpers |
 | Checkpointing | Atomic file storage with platform-dependent durability and exclusive ownership of a checkpoint identity |
 | Polling | Scheduling, OTLP mapping, backpressure, ACK/NACK handling, checkpoint integration, lifecycle, and telemetry |
-| Vendor receiver | Native driver, connection/authentication settings, SQL validation, type conversion, and node registration |
+| Vendor receiver | Native driver, connection/authentication settings, result discovery, type conversion, and node registration |
 
 The goal is to share polling, delivery, checkpointing, and resource-management
 behavior without putting every database driver into one receiver. A vendor
-receiver owns its connection configuration, native driver, SQL dialect checks,
+receiver owns its connection configuration, native driver, native bindings,
 and component registration. The shared crate must not depend on those vendor
 implementations.
 
 The design is scheduled, read-only query polling, not Change Data Capture
 (CDC). The [database receiver RFC][database-rfc] remains broader than the initial
-single-query, composite-watermark runtime.
+single-query runtime with snapshot, scalar, and composite modes.
 
 ## Architecture and Responsibilities
 
@@ -63,8 +63,8 @@ Existing Dataflow host
 
 | Responsibility | Shared scraper | Vendor receiver / host |
 | --- | --- | --- |
-| Query policy | Common limits and validated plan | Operator-authored SQL and dialect-specific validation |
-| Cursor parameters | Logical bind names and a composite cursor | Binding through the driver's parameter API |
+| Query policy | One native compiler, read-only policy, and required authored keyset guard | Native SQL preparation, typed parameter binding, and bounded fetching |
+| Cursor parameters | Logical bind names and a typed scalar or composite cursor | Binding through the driver's parameter API |
 | Row representation | Database-neutral values, metadata, and page contract | Native type inspection and precision-preserving conversion |
 | Timing and lifecycle | Common scheduling, control-message handling, and worker cleanup coordination | Native timeout, cancellation, and connection cleanup |
 | Progress | Common checkpoint policy, concrete file store, and source lease | Stable source identity and vendor-specific compatibility inputs |
@@ -99,8 +99,10 @@ cargo test -p otel-arrow-dfe-scraper
 
 A receiver implementation uses the library by constructing and validating
 `PollingConfig`, `WatermarkConfig`, `CheckpointConfig`, and `OutputConfig`,
-then passing them with its SQL to `CompiledQuery::compile`. Its adapter
-implements `DriverAdapter` to execute that plan.
+then passing them with authored SQL to `CompiledQuery::compile`. The adapter
+uses `SourceQuery::compile` with its database dialect before native preparation,
+resolves output names/types, and executes the explicit query with native cursor
+bindings and bounded fetching.
 
 The minimal shared polling block is:
 
@@ -188,11 +190,41 @@ Earlier pre-release configurations must rename `fetch_size` to
 `fetch_size_rows`; the old name is not accepted as an alias. The row-count
 meaning and bounds are unchanged.
 
+### Snapshot Polling
+
+Use `watermark: { mode: snapshot }` for a complete result on each polling
+interval. No cursor column, initial value, bind, uniqueness, or ordering is
+required. Snapshot results may include duplicate or null values. All selected
+columns are still mapped to the log body; no column is tracked as progress.
+
+A nonempty snapshot is one pending batch. Only its matching ACK followed by a
+successful checkpoint write advances the durable revision. The cursor is JSON
+`null` (no source position), not a row offset, hash, or stored copy of the data.
+The next poll starts after `interval`, regardless of catch-up budgets. An empty
+snapshot emits nothing, leaves the checkpoint unchanged, and waits the interval.
+
+Adapters must return a complete bounded snapshot or fail. They must detect
+results exceeding `max_rows_per_poll` or the normalized-byte limit, rather than
+silently return a prefix. The shared encoder rejects snapshots exceeding the
+serialized-byte limit; it never emits or checkpoints a prefix. Split an oversized
+source into independently configured queries or increase the supported bounds.
+An adapter can classify deterministic overflow as source-pausing: the receiver
+retains ownership and its checkpoint, emits nothing, and remains responsive to
+drain and shutdown while unrelated pipeline sources continue.
+
+NACKs, crashes before commit, and restarts re-execute the full query. Retries read
+the data available at that time; no historical result is retained. Unchanged rows
+are emitted again on every interval, and changes between polls can be missed.
+This is periodic observation, not CDC, deduplication, or guaranteed replay of
+transient rows. The existing source lease, checkpoint identity checks, permanent
+rejection policy, and worker cleanup rules still apply.
+
 ### Watermark Configuration
 
-Only `mode: composite` is represented by the current enum. `scalar` and
-`snapshot` are RFC proposals, not supported modes. The RFC's conceptual
-`composite_watermark` spelling is not an accepted value for this schema.
+`mode: snapshot`, `mode: scalar`, and `mode: composite` are supported.
+Vendor receivers must explicitly support
+and validate a mode before executing it; these examples are shared contract
+values, not complete runnable receiver configurations.
 
 ```yaml
 # A WatermarkConfig value.
@@ -210,7 +242,7 @@ tie_breaker:
 
 | Field | Type | Default | Validation / meaning |
 | --- | --- | --- | --- |
-| `mode` | string | **required** | Only `composite`. |
+| `mode` | string | **required** | `composite` for the fields below; `scalar` uses the separate schema below. |
 | `timestamp.column` | string | **required** | Non-empty result-column name. Must differ from the tie-breaker column, ignoring ASCII case. |
 | `timestamp.bind` | string | **required** | Logical bind name without a leading colon. Must differ from the tie-breaker bind, ignoring ASCII case. |
 | `timestamp.initial` | string | **required** | Non-empty initial timestamp text. Parsing and normalization are adapter responsibilities. |
@@ -225,6 +257,75 @@ representation and deterministic ordering.
 `CompositeCursor` deliberately has no `Ord` or `PartialOrd` implementation:
 timestamp strings with different offsets or fractional precision cannot be
 ordered safely as text. The polling controller compares validated UTC instants.
+
+#### Scalar Watermarks
+
+Scalar mode uses one non-null, unique, strictly increasing key. It does not
+manufacture a timestamp or a hidden tie-breaker. Configure the value type
+explicitly; integer-looking strings remain strings.
+
+```yaml
+mode: scalar
+column: EVENT_ID
+bind: last_key
+initial:
+  type: int64
+  value: 0
+```
+
+| Field | Requirement |
+| --- | --- |
+| `column` | Non-empty result-column name. |
+| `bind` | Named parameter without `:`; ASCII letters, digits, and underscores, starting with a letter or underscore. |
+| `initial.type` | One of `int64`, `uint64`, `string`, or `timestamp`. |
+| `initial.value` | Exact value of the declared type; required, never null. |
+
+| Type | Example initial value | Ordering |
+| --- | --- | --- |
+| `int64` | `-1` | Signed 64-bit numeric order. |
+| `uint64` | `18446744073709551615` | Unsigned 64-bit numeric order; no signed or floating-point conversion. |
+| `string` | `""` | Binary UTF-8 order, not numeric, locale-aware, or case-insensitive order. |
+| `timestamp` | `"2026-01-01T00:00:00.123456789Z"` | Chronological UTC instants; original text is retained for binding and checkpoints. |
+
+Text values are bounded to 1024 UTF-8 bytes. Empty strings are valid; malformed
+timestamps are not. Timestamp formats match the composite timestamp parser;
+timezone-less values have UTC semantics. Floating-point, decimal, boolean,
+binary, and null cursors are not supported by this scalar contract.
+
+An illustrative scalar query using a colon-prefixed cursor parameter is:
+
+```sql
+SELECT EVENT_ID, MESSAGE
+FROM EVENTS
+WHERE EVENT_ID > :last_key
+ORDER BY EVENT_ID ASC
+```
+
+The query supplies the exclusive cursor predicate and ascending ordering.
+Adapters bind the declared native type, validate output metadata and actual
+cursor values, and reject unsupported types or collations. String ordering
+must agree with Rust UTF-8 byte ordering, including trailing spaces. Cursor
+values are never interpolated into SQL text.
+
+The initial value is an **exclusive** lower bound, so a source row equal to it
+is not collected. Scalar timestamps must be unique; use composite mode when
+several rows can share a timestamp. Uniqueness must hold over the result, not
+just the currently fetched page, because page or byte limits can split ties.
+Strictly increasing IDs alone do not prove commit-visible ordering: late commits
+below an acknowledged key can still be missed. Stable keys, source retention,
+and the existing downstream acknowledgement requirements continue to apply.
+
+Every returned row must advance beyond the prior cursor with the same type.
+Duplicate, backward, malformed, or mismatched positions fail closed, even if
+the final row would advance. The last **emitted** row is checkpointed only after
+ACK and durable write; NACK retains the committed position for replay.
+
+Existing composite checkpoints retain their version-1 representation and
+checksum. Scalar checkpoints carry explicit type tags and preserve full-width
+integers and timestamp text. Startup rejects a checkpoint with a different
+mode or scalar type before fetching rows. Receiver configuration fingerprints
+must include the mode, column, bind, and typed initial value; changing them
+requires an intentional checkpoint migration or a new checkpoint identity.
 
 ### Checkpoint Configuration
 
@@ -266,33 +367,140 @@ infer OTLP fields from matching column names. Richer mapping is future work.
 
 ### SQL Validation
 
-`CompiledQuery::compile` currently performs only these shared SQL checks:
+Oracle, PostgreSQL, and SQL Server use one `SourceQuery` contract. There is no
+strict/relaxed flag or legacy execution fallback. `query.statement` describes
+the data to collect and, for incremental modes, keeps the explicit checkpoint
+predicate and final ascending `ORDER BY`. The receiver binds the saved cursor
+(or configured initial value), adds a fetch bound where appropriate, and
+verifies result metadata and cursor boundaries.
 
-1. The statement is at most 16 KiB, measured in UTF-8 bytes.
-2. Its first whitespace-delimited word is `SELECT`, ignoring ASCII case.
+Allowed native relational SQL includes joins, views, CTEs, subqueries, arbitrary
+`WHERE` expressions, casts and functions, datetime literals, grouping, window
+functions, and set operations. Comments, quoted identifiers, wildcards, and one
+final semicolon are accepted. There is no function allowlist, join-count
+restriction, or mandatory catalog/index proof. Non-cursor projections may use
+expressions; cursor columns must be explicitly selected references to the same
+columns used by the guard, optionally renamed through result aliases.
+The selected dialect must be parseable and composable; native preparation still
+checks database syntax, permissions, and result types.
+SQL Server and Oracle `--` comments must use LF or CRLF line endings; lone CR
+comment boundaries are rejected because the parser cannot represent them safely.
+Carriage returns inside string literals and block comments are preserved.
 
-These checks do not prove SQL is safe. Before executing SQL or starting polling,
-each adapter's `validate_query` must apply its dialect's rules to:
+For example, PostgreSQL source SQL can include:
 
-- Require one read-only SELECT; reject extra statements and row-locking forms
-  such as `SELECT ... FOR UPDATE`.
-- Verify both cursor binds are real parameters used by a complete keyset
-  predicate that selects only rows strictly after the supplied cursor.
-- Require deterministic ascending timestamp/tie-breaker ordering consistent
-  with the predicate and selected cursor columns.
-- Require non-null cursor columns with supported UTC timestamp and signed
-  `int64` tie-breaker types.
+```sql
+SELECT e.event_ts, e.event_id, COALESCE(c.name, 'unknown') AS customer_name
+FROM public.events e
+LEFT JOIN public.customers c ON c.customer_id = e.customer_id
+WHERE e.created_at >= TIMESTAMPTZ '2026-11-01 00:00:00+00'
+  AND (e.status IN ('ready', 'retry') OR e.priority >= 5)
+  AND (
+    e.event_ts > :last_timestamp
+    OR (e.event_ts = :last_timestamp AND e.event_id > :last_id)
+  )
+ORDER BY e.event_ts ASC, e.event_id ASC
+```
 
-Reject unsupported or ambiguous forms. Bind cursor values as parameters, never
-SQL string concatenation. A least-privileged read-only account is required, but
-does not replace adapter validation.
+Scalar mode requires `key > :bind` (or its native dialect equivalent).
+Composite mode requires `ts > :ts OR (ts = :ts AND id > :id)`; PostgreSQL also
+accepts `(ts, id) > (:ts, :id)`. Parentheses are accepted. The keyset must be a
+mandatory top-level `WHERE` condition, optionally combined with arbitrary
+business filters through `AND`. An `OR` outside the keyset that bypasses it is
+rejected. Put a parenthesized composite keyset before adding `AND` filters.
+
+The final order must use the selected cursor columns ascending, with Oracle
+`COLLATE BINARY` for string cursors. The guard must reference the actual selected
+source column, not an unrelated same-named column from another joined table.
+Result aliases may be used for ordering, with the database's identifier-case
+rules. A bare order name must resolve to the cursor result, not a different
+output alias shadowing its input column. When unnamed expressions make that
+resolution ambiguous, use the cursor's explicit result alias or a qualified
+source reference. For CTEs/subqueries/set operations,
+place the guard on the final `SELECT` whose cursor columns are returned; an
+unguarded top-level `UNION` is not an incremental keyset.
+
+SQL Server keeps `@configured_name`, Oracle keeps `:configured_name`, and
+PostgreSQL accepts either `:configured_name` or native `$1`/`$2`, not both in
+one statement. Driver-native parameter rewriting does not touch literals,
+comments, or quoted identifiers. PostgreSQL array-slice delimiters and
+PostgreSQL/SQL Server JSON-constructor separators, such as
+`JSON_OBJECT('id': 1)`, are not parameter markers.
+Top-level incremental `TOP`, `LIMIT`, `OFFSET`, and `FETCH` are rejected because
+the receiver supplies bounded fetching. Oracle `ROWNUM` predicates in the final
+incremental query are also rejected: they can discard rows before cursor sorting
+and skip data. The same restriction applies to nested query scopes when they
+depend on a cursor parameter, directly or through derived inputs and CTE chains.
+For example, an inner `WHERE id > :last_id` combined with `LIMIT`, `TOP`, or
+`ROWNUM` can omit lower IDs before the final sort; an outer guard cannot recover
+those rows. Remove that inner pagination and let the receiver bound the page.
+
+The compiler respects CTE scopes, shadowing, and recursive dependencies.
+Correlated scopes, including `LATERAL` and `APPLY`, conservatively inherit cursor
+dependence from their outer input sources. Static limited sources should be
+separate cursor-independent CTEs or non-lateral derived tables. Identifier
+resolution is conservative where database collation rules are unknown.
+Native ordering/limits inside cursor-independent source queries keep their meaning.
+
+With the pinned parser, unqualified `TABLE events ...` shorthand can hide the
+following clause and is rejected in incremental queries. Use
+`SELECT ... FROM events ...` instead; schema-qualified independent
+`TABLE public.events ...` remains supported.
+
+Snapshots execute the native source unchanged. They may use their own ordering,
+limits, duplicate rows, and nullable values, but the complete requested result
+must fit the receiver's row and byte bounds.
+
+The shared parser rejects additional executable statements, writes (including
+data-modifying CTEs), `INTO`, row locks/isolation overrides (including SQL Server
+`READCOMMITTED` and `SNAPSHOT` hints), unbound parameters,
+and non-tabular clauses that cannot be composed safely. Input is limited to
+16 KiB and bounded parser/expression nesting. Result columns must have unique,
+nonempty names and supported native types; use aliases or explicit casts where
+necessary.
+
+Incremental cursors must be non-null and unique in the **returned result**, not
+just in the driving table. Nullable metadata is accepted; it does not impose a
+new database `NOT NULL` requirement. The receiver leaves the authored `WHERE`
+and `ORDER BY` null semantics unchanged, including native `NULLS FIRST` or
+`NULLS LAST` where supported. It adds neither `OR key IS NULL` nor a null-order
+modifier. Null cursor values actually returned by the query fail explicitly.
+Rows excluded by the query (including null keys excluded by its comparison)
+cannot be diagnosed by the receiver.
+Adapters inspect a successor cursor before cutting at row or normalized-byte
+limits. Duplicate/backward cursors fail before a prefix is returned. The
+controller checks every returned cursor before encoding can make a further
+byte-limited cut.
+
+These checks do not prove future source behavior. Late commits, changing join
+or filter eligibility, volatile cursor expressions, and mutable aggregates can
+violate incremental delivery requirements. Use snapshots when the source
+cannot supply stable, replayable positions. SQL validation is not a sandbox
+for functions or views with external effects: dedicated least-privileged
+accounts and database-enforced read-only execution remain necessary. Row
+limits do not bound database CPU or I/O for a join, sort, or aggregation.
+
+### Checkpoint compatibility
+
+Existing supported queries and configurations continue to work without
+rewriting SQL, resetting cursors, or moving checkpoint directories. The same
+dialect-specific identity algorithms are retained: SQL Server's v1 token
+canonicalization, Oracle's trimmed authored SQL and original mode-specific
+fields, and PostgreSQL's v5 raw-SQL identity. Generated parameter spellings
+and successor probes do not enter the fingerprint.
+
+Changing the query, watermark, or source identity still requires the existing
+compatibility review. A new filter or join can define a different stream;
+permissive validation does not make an old cursor correct for changed semantics.
+Incompatible state is rejected, never ignored or automatically reset. Preserve
+the committed checkpoint and follow stop-before-start ownership when making
+intentional source changes.
 
 ### Authentication and TLS
 
 Operators must provision a dedicated, least-privileged account with only the
 permissions needed for collection. The receiver does not audit account grants
-or roles. The Oracle adapter additionally uses read-only transactions and
-validates supported SQL forms.
+or roles. Oracle and PostgreSQL additionally use read-only transactions.
 
 There are no connection, password, TLS, or secret-provider fields in the shared
 configuration. These belong to the concrete receiver and capability integration.
@@ -312,10 +520,11 @@ support does not by itself implement database login.
 
 | Method / type | Responsibility |
 | --- | --- |
-| `DriverAdapter::system` | Return a stable database-system identity. `DatabaseSystem` currently contains only `Oracle`; that enum value does not include an Oracle driver. |
+| `DriverAdapter::system` | Return the stable Oracle, SQL Server, or PostgreSQL identity without introducing driver dependencies into the shared crate. |
 | `begin_operation` | Reset operation cancellation state and return a cancellation handle before native work begins. |
-| `validate_query` | Validate single-statement/read-only SQL, cursor binds, keyset predicate, ordering, and non-null cursor metadata before polling. |
+| `validate_query` | Validate the explicit keyset and read-only query, discover native result metadata, and prepare typed cursor bindings before polling. |
 | `execute` | Execute the validated query with bound cursor parameters and return a bounded `QueryPage` strictly after the committed cursor. |
+| `should_pause_source` | Classify deterministic source-local failures that should pause polling without terminating the pipeline; the default is `false`. |
 | `shutdown` | Stop workers and destroy native resources off the pipeline thread. The default is a no-op; an adapter owning such resources must override it. |
 | `classify_error` | Translate an adapter error into an engine `ReceiverErrorKind`; the default is `Other`. |
 | `DriverCancellation::cancel` | Request interruption of one active operation. The handle is cloneable and its future is local (`?Send`). |
@@ -332,6 +541,8 @@ materializing an arbitrary result set.
 | `ColumnMetadata` | Column name, adapter-reported type name, and nullability, shared by the page. |
 | `Row` | Ordered values corresponding to the result metadata. |
 | `CompositeCursor` | Timestamp text plus a signed 64-bit tie-breaker. |
+| `Cursor` | Scalar or composite position carried through polling, encoding, and checkpointing. |
+| `ScalarValue` | Explicitly typed signed integer, unsigned integer, string, or timestamp position. |
 | `CursorRow` | A row paired with its own source position. |
 | `QueryPage` | Shared column metadata and an ordered vector of cursor-bearing rows. |
 
@@ -422,7 +633,7 @@ memory was much larger. The measured peak includes the test process and
 encoding allocations, not native database or downstream buffers. It is a
 workload-specific sizing example, not a portable peak-memory bound.
 
-`CellValue` and `CompositeCursor` debug output redact their values; nested
+`CellValue`, `ScalarValue`, and `CompositeCursor` debug output redact their values; nested
 cursor rows/pages therefore do not reveal the cursor through their debug
 representation. `CompiledQuery` also redacts SQL and its initial cursor.
 Timestamp and tie-breaker configuration debug output redacts `initial`,
@@ -498,9 +709,9 @@ rejections are not implicitly treated as transient failures. Both policies retai
 only bounded controller state, not an encoded-page replay buffer. Replay still
 requires the documented source-retention and stable-row guarantees.
 
-The `database_receiver.source_paused` event explains operator recovery, and the
-`rejection_paused` gauge remains `1` on successive scrapes while paused (`0`
-otherwise). Retry scheduling and recovery emit
+The `database_receiver.source_paused` event explains operator recovery. For
+permanent downstream rejection, the `rejection_paused` gauge remains `1` on
+successive scrapes while paused (`0` otherwise). Retry scheduling and recovery emit
 `database_receiver.rejection_retry_scheduled` and
 `database_receiver.rejection_recovered`. These events never include downstream
 rejection text, which may contain customer data. During drain, either policy
@@ -513,6 +724,11 @@ failure during operation setup, startup validation, query execution, or reconnec
 stays inside the receiver instead of exhausting pipeline/controller recovery.
 Retries continue until the database recovers or the receiver stops. Delays are
 1, 2, 4, 8, 16, then 30 seconds between attempts, capped at 30 seconds thereafter.
+
+`DriverAdapter::should_pause_source` classifies deterministic operation failures
+that should stop only this source. A source-local pause emits and checkpoints
+nothing, retains ownership, and remains alive for telemetry, drain, and shutdown.
+Repair the source query or limits, then restart or reconfigure the receiver.
 These are shared runtime defaults, not configurable fields in this slice.
 The delay resets only after a successful query page, including an empty result,
 not merely after reconnect succeeds.
@@ -739,8 +955,10 @@ leases do not emit these runtime metrics by themselves.
 | `checkpoint_commits`, `checkpoint_failures`, `checkpoint_cleanup_failures` | Durable progress and persistence/cleanup failures. |
 | `cancellations`, `drains`, `shutdowns` | Cancellation attempts and received drain/shutdown requests, including during checkpoint writes and retries; not counts of successful cleanup. |
 
-The `rejection_paused` gauge is `1` while permanent rejection has paused the source
-and `0` otherwise. It remains observable even after counters have been scraped.
+The `rejection_paused` gauge is `1` while permanent rejection has paused the
+source and `0` otherwise. Adapter-classified source pauses do not set this
+downstream-rejection-specific gauge. It remains observable even after counters
+have been scraped.
 
 Measurement attributes are intentionally omitted to keep cardinality bounded.
 The RFC's duration histograms, lag gauges, and broader health signals are not
@@ -750,9 +968,9 @@ error messages must not become metric dimensions.
 ## Limits
 
 - This is not a runnable generic receiver, SQL Agent binary, installer, or exporter.
-- Only composite cursor configuration and `on_nack: rewind` are accepted; permanent rejection separately supports `on_permanent_nack: pause | retry`.
+- Snapshot, scalar, and composite configuration and `on_nack: rewind` are accepted; permanent rejection separately supports `on_permanent_nack: pause | retry`.
 - File checkpoints, leases, scheduling, mapping, and feedback are shared library functionality; database I/O and node registration remain vendor responsibilities.
-- Multiple named queries, jitter, snapshot/scalar polling, richer output mapping, collection of database metrics as an output signal, and CDC are not implemented. Internal runtime counters are implemented.
+- Multiple named queries, jitter, richer output mapping, collection of database metrics as an output signal, and CDC are not implemented. Internal runtime counters are implemented.
 - Byte-limit validation does not bound RSS or native allocations. Local memory-pressure state gates new fetches, but full global `MemoryAdmission` accounting is not implemented.
 - Authentication capabilities, credential rotation, TLS configuration, distributed ownership, and automatic source partitioning require separate work.
 - Bounded immediate catch-up is the default, with configurable cycle budgets and memory-pressure new-fetch gating. Whole-poll and normal-operation ACK deadlines are not; elapsed catch-up budgets only gate the next fetch.
