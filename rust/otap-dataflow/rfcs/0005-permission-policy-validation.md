@@ -101,7 +101,8 @@ instead names the discretionary effects a pipeline author chooses to wire in.
 | `data.reduce` | Removes records from the stream by dropping or sampling | filter, log_sampling |
 | `data.route` | Directs records to one selected output or replicates them across several | content_router, signal_type_router, partition, fanout |
 | `data.retain` | Holds admitted records beyond immediate pass-through: in-memory buffering, durable storage, or replay buffers | batch, durable_buffer, retry |
-| `data.transcode` | Converts between encoded bytes and native records | otlp/otap/kafka/topic receivers; encoding exporters |
+| `data.decode` | Converts encoded bytes into native records | otlp/otap/kafka receivers; processors and exporters that materialize encoded input |
+| `data.encode` | Converts native records into encoded bytes | encoding exporters; processors that re-encode |
 <!-- markdownlint-enable MD013 -->
 
 ### Action definitions
@@ -135,8 +136,16 @@ node's declaration is unambiguous.
   buffer), and replay or retry buffers. A pipeline that must not hold data at
   rest denies it.
 
-- **`data.transcode`** converts between independently encoded bytes and native
-  records -- decoding on ingress, encoding on egress, or re-encoding in between.
+- **`data.decode`** converts independently encoded bytes into native records.
+  Decoding exposes record content to the node, so a pipeline that must not let
+  any node read some data denies it.
+
+- **`data.encode`** converts native records into independently encoded bytes,
+  on egress or when re-encoding in between.
+
+Forwarding encoded bytes unchanged -- including an exporter that emits bytes
+already in its output encoding -- is neither `data.decode` nor `data.encode`.
+A node that only forwards encoded bytes declares neither action.
 
 ### Configuration-dependent effects
 
@@ -166,7 +175,7 @@ Three examples show the range:
 - **Router or inspector (the shape of the work changes the effect set).** A router
   that selects routes from encoded metadata performs `data.observe` and
   `data.route`. If its configuration requires inspecting decoded content, it must
-  decode first and additionally declares `data.transcode`.
+  decode first and additionally declares `data.decode`.
 
 **Declarations must over-approximate.** When a node cannot statically rule out an
 action under some configuration, it must declare that action. Under-declaring is
@@ -351,18 +360,21 @@ pub struct ActionManifest {
 }
 
 impl ActionManifest {
-    pub const NONE: Self = ActionManifest { actions: &[], conditional: None };
+    /// The node has not declared its actions; treated as every action.
+    pub const UNDECLARED: Self = /* ... */;
 }
 ```
 
 A node's full declared action set is its static `actions` plus whatever
-`conditional` returns for its configuration. Side-effect-free pass-through nodes
-declare `ActionManifest::NONE`. Coverage is enforced by an xtask structure check
-that requires every factory static to set `action_manifest` (the same approach as
-the component-inventory factory scan); `ActionManifest::NONE` is an explicit
-opt-out. The check also cross-references the declaration against the factory's
-`#[component_inventory]` attributes for consistency (for example, an encoding
-exporter must declare `data.transcode`).
+`conditional` returns for its configuration. `conditional` is evaluated after
+the node's own config validation, as a pure, deterministic function without I/O.
+
+`ActionManifest::UNDECLARED` is the default for a node whose actions have not
+been declared. Following the over-approximation rule, the check treats it as
+performing every action, so it is rejected by any policy or outport ceiling that
+denies anything. There is no manifest that declares "no actions" without listing
+them: a node that performs no data action declares an empty `actions` list
+explicitly, which is a reviewed claim rather than a default.
 
 ### The action vocabulary crate
 
@@ -417,22 +429,25 @@ family already resolves with its own rule rather than whole-struct override.
   action. The `default` (`allow` or `deny`) applies to actions named in neither
   list.
 
-- **Absent policy.** If no `policies.permissions` is declared at any scope, all
-  actions are permitted. The feature is opt-in: a configuration that does not use
-  it is unaffected, so this is a non-breaking addition and existing
-  configurations continue to validate unchanged.
+- **Absent policy.** If no `policies.permissions` is declared at any scope, the
+  policy chain permits all actions. The policy family is opt-in: a configuration
+  that does not use it is unaffected, so this is a non-breaking addition and
+  existing configurations continue to validate unchanged. Outport contracts
+  (below) are declared in node code, not by the policy family, and apply
+  whether or not `policies.permissions` is configured.
 
 - **Widening is an error.** If a child scope allows an action that its parent's
   effective set excludes, the build fails with `PermissionWidensParentScope`.
 
-### Transcode and transform
+### Decode, encode, and transform
 
 Encoded `pdata` is immutable to a node that only holds the encoded bytes, so
-altering encoded data is the action sequence `data.transcode` (to native
-records), then `data.transform`, then an optional second `data.transcode` to
-re-encode. Each is a distinct action checked independently against the policy, so
-a pipeline that may inspect but not alter encoded telemetry can allow
-`data.transcode` and `data.observe` while denying `data.transform`.
+altering encoded data is the action sequence `data.decode` (to native records),
+then `data.transform`, then an optional `data.encode` to re-encode. Each is a
+distinct action checked independently against the policy, so a pipeline that
+may inspect but not alter encoded telemetry can allow `data.decode` and
+`data.observe` while denying `data.transform`. A node that decodes in order to
+make a decision declares both `data.decode` and `data.observe`.
 
 ### Outport egress contracts
 
@@ -442,27 +457,48 @@ contracts, declared in node code:
 
 ```rust
 pub struct OutportContract {
-    /// Ceiling on actions any downstream-reachable node may perform.
-    pub downstream_allow: Option<&'static [Action]>,
-    /// Actions that must appear somewhere downstream before egress.
-    pub downstream_require: &'static [Action],
+    /// Every action declared by any node reachable from this output must be
+    /// listed here.
+    pub downstream_allow: &'static [Action],
 }
 
 pub struct WiringContract {
-    pub output_fanout: OutputFanoutRule,                      // existing
-    pub outports: &'static [(&'static str, OutportContract)], // new, by port name
-    pub default_outport: Option<OutportContract>,             // new
+    pub output_fanout: OutputFanoutRule, // existing
+    /// Derives per-output contracts from the node's validated configuration.
+    pub outports: Option<fn(&serde_json::Value) -> Vec<(PortName, OutportContract)>>,
 }
 ```
 
-The ceiling is transitive: every node reachable from an outport must have an
-effective permission set that is a subset of that outport's `downstream_allow`.
-A node's final effective permission is the intersection of its engine/group/
-pipeline policy chain and every outport ceiling on every path that reaches it.
-`downstream_require`
-asserts that at least one reachable node performs each required action, failing
-with `OutportRequirementUnmet` otherwise. The check reuses the same graph
-reachability as the rest of the pipeline build.
+Output port names are chosen in configuration (a node's `outputs` and the
+connection selectors), so contracts are derived from the node's configuration
+rather than keyed by static names. Like `conditional` actions, the function is
+evaluated after the node's own config validation, is pure and deterministic,
+and performs no I/O. A node that wants to constrain every output returns a
+contract for each output its configuration declares; there is no separate
+default-output contract.
+
+The ceiling is transitive and is checked against declarations: every action
+declared by any node reachable from a contracted output (its static actions plus
+its configuration-dependent actions; `UNDECLARED` counts as every action) must be
+listed in `downstream_allow`. Otherwise the build fails with
+`OutportDownstreamActionDenied`. A node reachable from several contracted
+outputs must satisfy every one of their ceilings.
+
+A ceiling constrains only the nodes that can receive data from the output. An
+output with no surviving connection has no downstream nodes and satisfies its
+ceiling. Whether an output must be connected is a delivery concern, not a
+permission: a node that depends on an output being wired verifies its own
+connected outputs when it starts.
+
+When `policies.permissions` is also configured, a node's effective permission is
+the intersection of its engine/group/pipeline policy chain and every outport
+ceiling on every path that reaches it.
+
+An outport contract is part of the node's trusted declaration: the node
+guarantees in its implementation that the data the contract protects is emitted
+only on the contracted output. As with action declarations, this is not
+enforced at runtime. The check reuses the same graph reachability as the rest of
+the pipeline build.
 
 ### Context requirement checking
 
@@ -491,9 +527,12 @@ named entries are guaranteed present, not the runtime values of those entries.
   `policies.context` requirement declarations only to verify them, and otherwise
   does not depend on context. Neither feature requires the other to be configured.
 
-- **Codec feature (`pdata-codec`).** `data.transcode` covers conversions a node
-  performs between encoded bytes and native records, including those carried out
-  through the codec service.
+- **Codec feature (`pdata-codec`).** `data.decode` and `data.encode` cover
+  conversions a node performs between encoded bytes and native records,
+  including those carried out through the codec service (for example
+  materializing native records, or encoding to an output plan). Borrowing
+  encoded bytes, and forwarding bytes whose encoding already matches the output
+  plan, are neither.
 
 - **Component inventory (RFC 0001).** The action declaration is cross-checked
   against `#[component_inventory]` attributes for consistency. The component
@@ -509,9 +548,9 @@ named entries are guaranteed present, not the runtime values of those entries.
   factory metadata.
 
 New error variants -- `NodeActionNotPermitted`, `PermissionWidensParentScope`,
-`OutportDownstreamActionDenied`, `OutportRequirementUnmet`, and
-`ContextRequirementUnmet` -- all carry `pipeline_group`, `pipeline`, and `node`
-context, consistent with existing startup errors, and are honored by
+`OutportDownstreamActionDenied`, and `ContextRequirementUnmet` -- all carry
+`pipeline_group`, `pipeline`, and `node` context (and the output port for
+outport errors), consistent with existing startup errors, and are honored by
 `--validate-and-exit`.
 
 ### Live reconfiguration
