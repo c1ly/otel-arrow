@@ -9,645 +9,550 @@ Tracking Issue: open-telemetry/otel-arrow#4227
 
 ## Summary
 
-Add a pipeline-build validation check that verifies a pipeline configuration
-against two independent contracts and rejects incompatible configurations before
-the pipeline runs. The two contracts are:
+Let operators state what a pipeline is permitted to do to telemetry, and reject
+any pipeline configuration that could do more, before the pipeline runs.
 
-1. **Action permissions.** Each node declares, in trusted factory code, the
-   data-plane actions it performs (for example `data.reduce`, `data.transform`,
-   `data.route`). A new `policies.permissions` configuration family allows or
-   denies actions at engine, group, and pipeline scope. The check
-   rejects a pipeline whose nodes perform actions the effective policy does not
-   permit.
+- Every node declares the **actions** it performs on data, such as reading
+  record content, removing records, or holding records at rest. Declarations
+  are part of the component, not of the user configuration.
+- A new `policies.permissions` policy family allows actions at engine, group,
+  and pipeline scope. A child scope may only narrow its parent.
+- A node may place an **outport contract** on one of its outputs. An action
+  ceiling caps the actions any node downstream may perform. An opaque output
+  carries bytes no node may read: only exporters that send the raw bytes as
+  they are may receive them. A Kafka receiver, for example, can guarantee that
+  messages it could not decode are delivered unchanged and never read.
 
-2. **Context requirements.** RFC 0004 (Pdata Context) lets a configuration
-   declare that a pipeline requires certain context entries at certain nodes
-   (`required_in`, `optional_in`, `required_out`). This check verifies that those
-   requirements actually hold for the pipeline graph -- that a required entry is
-   produced by a reachable upstream node and still present where it is required.
-
-Both contracts are verified only during the pipeline build, as part of
-configuration validation. Permissions are not enforced during pipeline runtime;
-once a configuration is accepted, the check does nothing further. A violation of
-either contract is reported with a precise, scope-attributed error, exactly as
-other invalid configurations are reported today.
-
-Scope note: this RFC proposes a small set of high-level actions as a starting
-point. RFC 0004
-continues to own the configuration definitions for context entries and their
-requirements; this RFC is the enforcement home that checks those requirements at
-pipeline build.
+Both checks run during configuration validation: at engine startup, in
+validate-only mode, and before a live reconfiguration commits. Nothing is
+enforced while data flows. A violation is reported like any other invalid
+configuration, naming the pipeline, the node, and the action.
 
 ## Motivation
 
 The engine is embedded as a library in downstream telemetry products. Operators
-of those products need two guarantees that the engine cannot express or verify
-today.
+of those products need to constrain what a pipeline does to telemetry,
+independently of which components a pipeline author wires together:
 
-First, operators need to constrain what a pipeline is permitted to do to
-telemetry, independently of which components a pipeline author wires together. A
-pipeline meant to be lossless should not silently contain a dropping processor;
-a pipeline that must not persist data should not contain a durable buffer.
-Nothing in the engine declares or checks what a node does to `pdata`. The
-`#[component_inventory]` mechanism (RFC 0001) records security-relevant metadata,
-but it is offline-only and is never consulted during configuration validation.
-The processor taxonomy in `docs/processors.md` describes data effects such as
-`may-drop` and `replicating` as prose traits, not as something checkable against
-a policy.
+- a pipeline meant to be lossless must not contain a node that drops records;
+- a pipeline that must not persist data must not contain a durable buffer;
+- a tenant pipeline that may inspect but not alter data must not contain a node
+  that rewrites records.
 
-Second, RFC 0004 lets a configuration declare that a pipeline requires context
-entries (for example, that an authorized-identity entry is present at a batch
-processor). Declaring that requirement is only useful if the engine verifies the
-pipeline actually satisfies it. Without that check, a configuration can require
-a context that no upstream node produces, and the mismatch surfaces only at
-runtime.
+Today nothing declares or checks what a node does to data. The component
+inventory (RFC 0001) records security-relevant metadata offline, but it is never
+consulted when a configuration is validated. The processor documentation
+describes effects such as "may drop" or "replicating" as prose, not as something
+a configuration can be checked against.
 
-In both cases the failure mode is the same: a misconfiguration that is silent
-until data is already flowing. This RFC makes both a configuration-validation
-error, surfaced at pipeline build with a clear message, before the pipeline runs.
-The outcome is narrow and honest: the check detects configurations that are
-incompatible with the declared permissions or context requirements. It does not
-observe or alter runtime behavior, and it does not by itself prevent data loss
-arising from causes outside the declared contracts.
+The failure mode is a misconfiguration that stays silent until data is already
+flowing. This RFC turns it into a validation error with a precise message. The
+outcome is deliberately narrow: the check rejects configurations that are
+incompatible with the declared permissions. It does not observe or alter runtime
+behavior, and it does not by itself prevent data loss from causes outside the
+declared contracts, such as crashes or component bugs.
 
 ## Guide-level explanation
 
-### Two contracts, one check
+### Actions
 
-The pipeline build already validates a configuration before a pipeline starts.
-This RFC adds two contract checks to that validation:
-
-- The **permission** check compares what each node declares it does against what
-  the `policies.permissions` configuration allows.
-- The **context requirement** check verifies that the context a configuration
-  declares it requires (RFC 0004) actually holds for the pipeline graph.
-
-### The action vocabulary
-
-This RFC proposes the following set of actions as a starting point. The set is
-open to change during review -- actions may be added, removed, merged, or
-renamed. Every current node maps onto this set.
-
-Every pipeline necessarily has a receiver and an exporter, so bringing data in
-and sending data out are not modeled as permissions: they would be granted
-universally and never represent a meaningful policy decision. The vocabulary
-instead names the discretionary effects a pipeline author chooses to wire in.
+An action names a discretionary effect a node has on the telemetry it handles.
+The vocabulary is small and coarse on purpose; each boundary is defined
+precisely so that a node's declaration is unambiguous.
 
 <!-- markdownlint-disable MD013 -->
 | Action | Meaning | Example nodes |
 | --- | --- | --- |
-| `data.observe` | Reads record content to make a decision, without changing or removing records | filter, routers, debug, resource_validator |
-| `data.transform` | Changes record content, or regroups records into different batches, without removing any | attributes, transform, recordset_kql, condense_attributes, log_parser, batch, temporal_reaggregation |
-| `data.reduce` | Removes records from the stream by dropping or sampling | filter, log_sampling |
-| `data.route` | Directs records to one selected output or replicates them across several | content_router, signal_type_router, partition, fanout |
-| `data.retain` | Holds admitted records beyond immediate pass-through: in-memory buffering, durable storage, or replay buffers | batch, durable_buffer, retry |
-| `data.decode` | Converts encoded bytes into native records | otlp/otap/kafka receivers; processors and exporters that materialize encoded input |
-| `data.encode` | Converts native records into encoded bytes | encoding exporters; processors that re-encode |
+| `data.observe` | Reads record content to make a decision or to display it, without changing or removing records | filter, content router, partition, debug, console |
+| `data.transform` | Changes record content or schema, or regroups records into different batches, without removing any | attributes, transform, log parser, batch, partition |
+| `data.reduce` | Discards admitted records, deliberately or on a failure path | filter, log sampling, drop-when-full buffers, noop exporter |
+| `data.route` | Directs records to one selected output or replicates them across several | content router, signal type router, fanout |
+| `data.retain` | Holds admitted records beyond immediate pass-through: in-memory buffering, durable storage, or replay | batch, durable buffer, retry, parquet exporter |
+| `data.decode` | Converts independently encoded bytes into native records, exposing record content | OTAP receiver, filter, most exporters |
+| `data.encode` | Converts native records into independently encoded bytes | OTLP and OTAP exporters, batch, durable buffer |
 <!-- markdownlint-enable MD013 -->
 
-### Action definitions
+Boundaries that matter in practice:
 
-The actions are deliberately coarse, but each boundary is defined precisely so a
-node's declaration is unambiguous.
+- **Observe.** Only reads that drive a decision or display content count: a
+  filter predicate, a routing or partition key, a branch condition, debug or
+  console output. A node that rewrites a field from another field's value, such
+  as hashing an attribute, transforms; it does not also observe. Deciding on
+  metadata that is not record content, such as the signal type, is not observe.
+- **Transform.** Covers regrouping records into different batches, because the
+  units flowing downstream change even when each record is unchanged.
+- **Reduce.** Any record the node accepted and then discards without reporting
+  failure upstream: filtering, sampling, dropping the oldest data when full,
+  expiring stored data, and discarding records on a failure path. Refusing data
+  at ingress or reporting a failure upstream (a negative acknowledgement) is not
+  reduce, because the sender still owns the data. A pipeline that must be
+  lossless denies it.
+- **Route.** Covers both choosing one destination and replicating to several.
+  Neither changes record content.
+- **Retain.** The node becomes responsible for records beyond pass-through:
+  waiting to fill a batch, persisting to storage, keeping copies until
+  delivery is confirmed. Waiting on a full downstream channel is backpressure,
+  not retain. A pipeline that must not hold data at rest denies it.
+- **Decode and encode.** Separate actions, so a pipeline can forward data it may
+  never read. Forwarding encoded bytes unchanged is neither action. Wrapping
+  received bytes without parsing them is not decode. A node that may decode
+  depending on the format of the data it receives declares decode, because the
+  format is only known at runtime.
 
-- **`data.observe`** reads record content or attributes to make a decision (a
-  filter predicate, a routing key, debug output). It neither modifies nor removes
-  records. A node that only observes is strictly less privileged than one that
-  transforms or reduces.
+Bringing data in and sending data out are not actions. Every pipeline has a
+receiver and an exporter, so such permissions would always be granted and never
+represent a decision.
 
-- **`data.transform`** changes the content of records (attributes, body,
-  resource) or their schema. It also covers regrouping records into different
-  batches -- combining or splitting batches -- even when individual records are
-  unchanged, because the units of data flowing downstream change. It does not
-  cover removing records to lower volume; that is `data.reduce`.
+### Declared actions
 
-- **`data.reduce`** removes records from the stream, whether by dropping
-  (a filter rule) or sampling (probabilistic reduction). Any intentional volume
-  reduction is `data.reduce`. A pipeline that must be lossless denies it.
+Each component declares the actions its node performs. The declaration is part
+of the component's code, reviewed with it, and never taken from user
+configuration, because a configuration author could misstate what a node does.
 
-- **`data.route`** directs records to outputs. It covers both selecting a single
-  destination (an exclusive router) and replicating the same records across
-  multiple destinations (fanout). Both decide where records go without changing
-  their content.
+A declaration has two parts:
 
-- **`data.retain`** means the node becomes responsible for admitted records
-  beyond immediate pass-through. It covers temporary in-memory buffering (a batch
-  processor waiting on size or time), durable on-disk storage (a write-ahead log
-  buffer), and replay or retry buffers. A pipeline that must not hold data at
-  rest denies it.
+- **fixed actions** the node always performs; and
+- **configuration-dependent actions** computed from the node's configuration
+  when the configuration is validated.
 
-- **`data.decode`** converts independently encoded bytes into native records.
-  Decoding exposes record content to the node, so a pipeline that must not let
-  any node read some data denies it.
+Examples:
 
-- **`data.encode`** converts native records into independently encoded bytes,
-  on egress or when re-encoding in between.
+- A **durable buffer** always declares `data.retain`. Configured to drop the
+  oldest data when full it also declares `data.reduce`; configured to apply
+  backpressure it does not.
+- A **transform processor** analyzes its configured query. Any query declares
+  `data.decode`; each operator then adds its own actions: a `where` clause adds
+  `data.observe` and `data.reduce`, setting or renaming fields adds
+  `data.transform`, a branch condition adds `data.observe`, routing to a named
+  output or forking adds `data.route`, and aggregation adds `data.observe`,
+  `data.transform`, and `data.reduce`. A configuration without any query
+  declares nothing.
+- A **Kafka receiver** always declares `data.decode`. Configured to copy message
+  headers into resource attributes, it also declares `data.transform` and
+  `data.encode`, because it rewrites and re-encodes those payloads.
+- A **fanout** always declares `data.route`. Unless it forwards without waiting
+  for acknowledgements, it also keeps copies until delivery is confirmed and
+  declares `data.retain`.
 
-Forwarding encoded bytes unchanged -- including an exporter that emits bytes
-already in its output encoding -- is neither `data.decode` nor `data.encode`.
-A node that only forwards encoded bytes declares neither action.
+A few nodes illustrate declarations that are easy to get wrong:
 
-### Configuration-dependent effects
+- An **OTLP receiver** declares nothing: it wraps received bytes without
+  parsing them.
+- A **noop exporter** declares `data.reduce`: it acknowledges and discards
+  everything it receives.
+- A **signal type router** declares only `data.route`: it decides on the signal
+  type, never on record content.
+- A **retry processor** declares only `data.retain`: when retries run out it
+  reports the failure upstream instead of discarding the data.
 
-A node's declared actions reflect its configured behavior, not just its
-component type. The same component can perform different effects depending on how
-it is configured, and its declaration must match. A node expresses this by
-deriving part of its declaration from its own configuration (see "Declaring
-actions" in the reference section): its full action set is a fixed base plus
-whatever its configuration adds, computed at configuration time.
+Declarations must **over-approximate** every valid configuration: when a node
+cannot rule out an action, it declares it. Under-declaring would let a policy
+accept a node that violates it; over-declaring only makes a strict policy
+stricter than necessary. A configuration that cannot be parsed is not
+over-approximated; it is rejected as invalid, exactly as the node's own
+validation rejects it.
 
-Three examples show the range:
-
-- **Durable buffer (a flag changes the effect set).** A durable buffer always
-  holds data, so it always declares `data.retain`. Configured to apply
-  backpressure when full, it never discards data and declares only `data.retain`.
-  Configured to drop the oldest data when full, it can discard admitted records
-  and declares both `data.retain` and `data.reduce`. A policy that denies
-  `data.reduce` then rejects the drop-configured buffer but accepts the
-  backpressure-configured one.
-
-- **Transform processor (an embedded program changes the effect set).** A
-  transform processor that only enriches records declares `data.observe` and
-  `data.transform`. If its configured program contains a clause that eliminates
-  records, it also declares `data.reduce`. To know this, the node must statically
-  analyze its own program at configuration time, not just read a flag.
-
-- **Router or inspector (the shape of the work changes the effect set).** A router
-  that selects routes from encoded metadata performs `data.observe` and
-  `data.route`. If its configuration requires inspecting decoded content, it must
-  decode first and additionally declares `data.decode`.
-
-**Declarations must over-approximate.** When a node cannot statically rule out an
-action under some configuration, it must declare that action. Under-declaring is
-unsound: the policy would accept the configuration while the node could violate
-it at runtime. Over-declaring is safe: at worst a stricter-than-necessary policy
-rejects a node that would not have violated it. A node whose configured program
-contains a construct whose effect cannot be determined statically must therefore
-declare the broader action set.
-
-Supporting configuration-dependent effects places work on the node author. For a
-node whose effects vary with configuration, the author must:
-
-- enumerate every configuration dimension that changes the node's data effects and
-  reflect each one in the declaration;
-- compute the configuration-dependent part as a pure, deterministic function
-  evaluated at configuration time, after the node's own config validation, without
-  I/O;
-- statically analyze any embedded program or sub-configuration where effects are
-  not a simple flag, declaring the broader set when an effect cannot be resolved;
-- keep the declaration in sync with what the node actually does at runtime -- it
-  is a trusted contract -- and back it with tests that assert the declared effects
-  match the implemented behavior.
+A component whose actions have not been reviewed is treated as performing
+every action, so it cannot be used in a pipeline whose policy denies anything.
+A source check keeps production components reviewed: every production node must
+declare its actions explicitly, and configuration-dependent declarations must
+use the shared mechanism that parses configuration the same way the node does.
+The only exceptions are listed with a reason: topic endpoints, until ceilings
+follow data across topics, and components that are not implemented yet.
 
 ### Authoring a permissions policy
 
-Permissions use an allowlist model. The recommended engine-scope default is
-`deny`, so a pipeline is granted only the actions it is explicitly allowed. A
-`deny` entry always beats an `allow` entry for the same action.
+A permissions policy has a required `default` and optional `allow` and `deny`
+lists:
 
 ```yaml
 policies:
   permissions:
-    default: deny
-    allow:
-      - data.observe
-      - data.transform
-      - data.route
-    deny:
-      - data.retain
+    default: allow          # actions in neither list
+    deny: [data.reduce]     # this engine must be lossless
 ```
 
-Policies may be declared at engine, group, and pipeline scope. A child scope may
-only narrow its parent. This example forbids reducing for the whole engine and
-tightens one pipeline further:
+- `default` decides every action named in neither list, including actions
+  added to the vocabulary in the future. It is required, so that choice is
+  always explicit.
+- `deny` beats `allow` for the same action. Listing an action in both is a
+  configuration error.
+
+Each operator scenario is one short declaration:
+
+<!-- markdownlint-disable MD013 -->
+| Scenario | Policy |
+| --- | --- |
+| Lossless | `default: allow`, `deny: [data.reduce]` |
+| No data at rest | `default: allow`, `deny: [data.retain]` |
+| Inspect only | `default: deny`, `allow: [data.observe, data.route, data.decode, data.encode]` |
+<!-- markdownlint-enable MD013 -->
+
+Policies may be declared at engine, group, and pipeline scope. A child scope
+may only narrow its parent:
 
 ```yaml
 policies:
   permissions:
-    default: deny
-    allow: [data.observe, data.route, data.transform]
+    default: allow
+    deny: [data.reduce]
 groups:
   tenant_a:
     pipelines:
-      ingest:
+      inspect_only:
         policies:
           permissions:
-            # subset of the engine ceiling; removing data.transform is allowed,
-            # adding data.reduce would be rejected as widening.
-            allow: [data.observe, data.route]
+            default: deny
+            allow: [data.observe, data.route, data.decode, data.encode]
 ```
 
-### Enforcing a required context
+Without a `permissions` policy at any scope, every action is permitted, so
+existing configurations validate unchanged. The engine's internal telemetry
+pipeline is not subject to operator permissions.
 
-RFC 0004 lets a configuration declare that a pipeline requires context entries at
-certain nodes. This RFC verifies that the requirement holds for the pipeline. The
-`policies.context` block below is defined by RFC 0004; this RFC only reads it and
-checks it against the graph.
+### Rejected configurations
 
-```yaml
-policies:
-  # Defined and owned by RFC 0004. This RFC enforces its requirements.
-  context:
-    entries:
-      tenant:
-        - type: authorized_identity
-          name: customer_id
-    required_in:
-      - node: batch0
-        entry: tenant          # tenant must be present where batch0 consumes it
-    required_out:
-      - node: router0
-        entry: tenant          # router0 must produce tenant on its outputs
-```
-
-The context requirement check verifies that every path reaching `batch0` carries
-`tenant` (some reachable upstream node produces it, and nothing between removes
-it), and that `router0` produces `tenant` on its outputs. If the pipeline cannot
-satisfy a declared requirement, the configuration is rejected at build.
-
-### A rejected configuration
-
-If a node performs an action its effective policy does not permit, the build
-fails:
+A node performing an action its policy denies:
 
 ```text
-pipeline_group=tenant_a pipeline=ingest node=drop_noise:
-  component `urn:otel:processor:filter` performs action `data.reduce`,
-  which is not permitted. Denied by pipeline-scope permissions policy
-  (effective allow set: data.observe, data.route).
+Invalid permissions in pipeline_group=tenant_a pipeline=inspect_only:
+Node `drop_noise` (urn:otel:processor:filter) performs action `data.reduce`,
+which the pipeline-scope permissions policy does not allow
+(allowed: [data.observe, data.route, data.decode, data.encode])
 ```
 
-Widening a parent scope is also a failure:
+A child scope widening its parent:
 
 ```text
-pipeline_group=tenant_a pipeline=ingest:
-  permissions policy allows `data.reduce`, which is denied by the
-  engine-scope permissions policy. A child scope may only narrow its
-  parent (subset-only).
+Invalid permissions in pipeline_group=tenant_a pipeline=inspect_only:
+the pipeline-scope permissions policy allows `data.reduce`, which the
+engine-scope policy does not allow; a child scope may only narrow its parent
 ```
 
-An unsatisfied context requirement is reported the same way:
+A node downstream of an action ceiling:
 
 ```text
-pipeline_group=tenant_a pipeline=ingest node=batch0:
-  context entry `tenant` is required at this node but is not produced by
-  any reachable upstream node. Declared in `policies.context.required_in`.
+Invalid pipeline contract in pipeline_group=default pipeline=tap:
+Node `rewrite` is reachable from output `inspect` of node `router` and
+declares action `data.transform`, which the output's egress contract does not
+allow (allowed: [data.observe, data.decode, data.encode])
+```
+
+A node on an opaque output that cannot send opaque payloads:
+
+```text
+Invalid pipeline contract in pipeline_group=default pipeline=ingest:
+Node `inspect` (urn:otel:processor:filter) is reachable from opaque output
+`dead_letter` of node `kafka_in`: only exporters may receive opaque payloads
+```
+
+A ceiling on an output with nowhere to go:
+
+```text
+Invalid pipeline contract in pipeline_group=default pipeline=ingest:
+Output `dead_letter` of node `kafka_in` has an egress contract but no
+connected destination
 ```
 
 ## Reference-level explanation
 
-### The configuration-time contract check
+### Where the check runs
 
-Both checks run during the pipeline build, in the controller's configuration
-validation path. They are added as a new function,
-`validate_pipeline_contracts`, called from `validate_engine_components`
-(`crates/controller/src/startup.rs`) alongside the existing
-`validate_pipeline_components` and `validate_rate_limiter_bindings`.
+The check is part of configuration validation, the stage that already resolves
+policies across scopes and checks every node's configuration. It needs three
+inputs, all available there and only there:
 
-This location is chosen because it is the only point in the engine where the
-three inputs a contract check needs are available together, during configuration
-validation and before a pipeline runs:
+- each pipeline's policies resolved across engine, group, and pipeline scope;
+- the pipeline's node graph; and
+- each node's component, to read its declared actions, outport contracts, and
+  whether it can send opaque payloads.
 
-- **resolved policies across scopes** -- `validate_engine_components` iterates the
-  result of `OtelDataflowSpec::resolve()`, so each pipeline's effective policies
-  (including the resolved `policies.context` declarations) are in hand;
-- **the node graph** -- each resolved pipeline is a `PipelineConfig` exposing
-  `node_iter()` and `connection_iter()`;
-- **per-node factory metadata** -- the function holds the `PipelineFactory`
-  registry and already resolves each node URN to its factory to call
-  `validate_config`; it can equally read a node's declared actions.
+Engine startup, validate-only mode, per-pipeline live updates, and full
+configuration reconcile all run this stage, so all four paths enforce the same
+rules. Building a pipeline afterwards does not repeat the check; it assumes its
+input was validated. No new lifecycle phase is introduced.
 
-The existing `validate_rate_limiter_bindings` is the precedent: a per-node check
-that consults resolved policies and lives in exactly this place. The new check
-reuses a graph-reachability helper (the engine already builds connection
-adjacency for cycle detection and wiring-contract checks; this consolidates that
-into one reusable walk). No new validation pass or lifecycle phase is introduced.
+The check runs after each node's own configuration has been validated, so a
+node's configuration-dependent actions are only ever computed from a
+configuration that the node accepts.
 
-Because `--validate-and-exit` runs this same validation path, a configuration can
-be fully checked without starting any pipeline.
+### Computing a node's declared actions
 
-### Declaring actions
-
-A node declares the actions it performs as a trusted contract in its factory
-code, next to the existing `wiring_contract` field. The declaration is
-authoritative: it comes from the component's own code, never from untrusted
-configuration.
-
-```rust
-#[distributed_slice(OTAP_PROCESSOR_FACTORIES)]
-pub static FILTER_PROCESSOR: ProcessorFactory<OtapPdata> = ProcessorFactory {
-    name: FILTER_PROCESSOR_URN,
-    create: /* ... */,
-    context_declarations: None,
-    wiring_contract: WiringContract::UNRESTRICTED,
-    action_manifest: ActionManifest {
-        actions: &[Action::Data(DataAction::Observe), Action::Data(DataAction::Reduce)],
-        conditional: None,
-    },
-    validate_config: /* ... */,
-};
+```text
+declared_actions(node):
+    actions = component.fixed_actions
+    if component has configuration-dependent actions:
+        typed = parse node.config as the component's configuration type
+        if parsing fails: reject the configuration as invalid
+        actions = actions + component.conditional_actions(typed)
+    return actions
 ```
 
-```rust
-pub struct ActionManifest {
-    /// Actions the node always performs.
-    pub actions: &'static [Action],
-    /// Actions performed only under some configurations. The function
-    /// inspects the node's config and returns the additional actions it
-    /// then performs (for example, a drop-when-full durable buffer adds
-    /// data.reduce).
-    pub conditional: Option<fn(&serde_json::Value) -> Vec<Action>>,
-}
-
-impl ActionManifest {
-    /// The node has not declared its actions; treated as every action.
-    pub const UNDECLARED: Self = /* ... */;
-}
-```
-
-A node's full declared action set is its static `actions` plus whatever
-`conditional` returns for its configuration. `conditional` is evaluated after
-the node's own config validation, as a pure, deterministic function without I/O.
-
-`ActionManifest::UNDECLARED` is the default for a node whose actions have not
-been declared. Following the over-approximation rule, the check treats it as
-performing every action, so it is rejected by any policy or outport ceiling that
-denies anything. There is no manifest that declares "no actions" without listing
-them: a node that performs no data action declares an empty `actions` list
-explicitly, which is a reviewed claim rather than a default.
-
-### The action vocabulary crate
-
-A new leaf crate `crates/action-syntax/` holds the single definition of the
-action vocabulary, modeled on `crates/component-inventory-syntax/`. It depends
-only on `syn`/`proc-macro2`, so it can be shared by the config crate, the engine
-crate, and xtask without pulling in the runtime. It defines the vocabulary as a
-stable set of named data-plane effects grouped under a single `Action` type (so
-more effect families can be added later without reshaping the type), with parsing
-and a canonical list of known actions, mirroring the existing `Protocol`/`Auth`
-vocabulary types. The engine re-exports these as runtime types, as `inventory.rs`
-re-exports `Category`. The
-concrete Rust spelling of the vocabulary is an implementation detail settled when
-the crate lands.
-
-### The `policies.permissions` family
-
-A new module `crates/config/src/permissions_policy.rs` defines the policy family.
-It uses `#[serde(deny_unknown_fields)]`, provides a `validation_errors` method for
-declaration-local checks, rejects duplicates with a custom deserializer, and
-supplies a manual `JsonSchema` with Kubernetes CEL rules for CRD compatibility.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PermissionsPolicy {
-    #[serde(default)]
-    pub default: PermissionDefault, // Deny | Allow; default Deny
-    #[serde(default)]
-    pub allow: Vec<Action>,
-    #[serde(default)]
-    pub deny: Vec<Action>,
-}
-```
-
-A `permissions: Option<PermissionsPolicy>` field is added to `Policies`
-(`crates/config/src/policy.rs`), which already resolves across engine, group, and
-pipeline scope.
+The configuration-dependent part is pure and deterministic and performs no I/O.
+It parses the configuration with the same rules the node's own validation uses,
+so a configuration is never accepted by one and rejected by the other. A
+component whose actions depend on an embedded program, such as a query, analyzes
+that program and declares the broader set for any construct whose effect it
+cannot determine.
 
 ### Permission resolution
 
-Permissions resolve across scopes by intersection -- a child scope may only
-narrow its parent, never widen it. This differs from the nearest-scope-wins
-behavior of most policy families, matching the precedent that the `resources`
-family already resolves with its own rule rather than whole-struct override.
+Each scope's policy denotes a set of allowed actions:
 
-- **Inheritance.** A scope inherits its parent's effective allowed set and may
-  tighten it with its own `allow`/`deny`. The effective set for a pipeline is the
-  intersection down the chain: engine, then group, then pipeline.
-
-- **Allow/deny precedence within a scope.** `deny` beats `allow` for the same
-  action. The `default` (`allow` or `deny`) applies to actions named in neither
-  list.
-
-- **Absent policy.** If no `policies.permissions` is declared at any scope, the
-  policy chain permits all actions. The policy family is opt-in: a configuration
-  that does not use it is unaffected, so this is a non-breaking addition and
-  existing configurations continue to validate unchanged. Outport contracts
-  (below) are declared in node code, not by the policy family, and apply
-  whether or not `policies.permissions` is configured.
-
-- **Widening is an error.** If a child scope allows an action that its parent's
-  effective set excludes, the build fails with `PermissionWidensParentScope`.
-
-### Decode, encode, and transform
-
-Encoded `pdata` is immutable to a node that only holds the encoded bytes, so
-altering encoded data is the action sequence `data.decode` (to native records),
-then `data.transform`, then an optional `data.encode` to re-encode. Each is a
-distinct action checked independently against the policy, so a pipeline that
-may inspect but not alter encoded telemetry can allow `data.decode` and
-`data.observe` while denying `data.transform`. A node that decodes in order to
-make a decision declares both `data.decode` and `data.observe`.
-
-### Outport egress contracts
-
-A node can cap what the subgraph downstream of one of its outputs may do.
-`WiringContract` (`crates/engine/src/wiring_contract.rs`) gains per-output egress
-contracts, declared in node code:
-
-```rust
-pub struct OutportContract {
-    /// Every action declared by any node reachable from this output must be
-    /// listed here.
-    pub downstream_allow: &'static [Action],
-}
-
-pub struct WiringContract {
-    pub output_fanout: OutputFanoutRule, // existing
-    /// Derives per-output contracts from the node's validated configuration.
-    pub outports: Option<fn(&serde_json::Value) -> Vec<(PortName, OutportContract)>>,
-}
+```text
+allowed(policy):
+    set = every action if policy.default is allow, otherwise no action
+    set = set + policy.allow
+    set = set - policy.deny
+    return set
 ```
 
-Output port names are chosen in configuration (a node's `outputs` and the
-connection selectors), so contracts are derived from the node's configuration
-rather than keyed by static names. Like `conditional` actions, the function is
-evaluated after the node's own config validation, is pure and deterministic,
-and performs no I/O. A node that wants to constrain every output returns a
-contract for each output its configuration declares; there is no separate
-default-output contract.
+A pipeline's effective permissions narrow from engine to group to pipeline. A
+scope without a policy inherits its parent's effective permissions unchanged.
 
-The ceiling is transitive and is checked against declarations: every action
-declared by any node reachable from a contracted output (its static actions plus
-its configuration-dependent actions; `UNDECLARED` counts as every action) must be
-listed in `downstream_allow`. Otherwise the build fails with
-`OutportDownstreamActionDenied`. A node reachable from several contracted
-outputs must satisfy every one of their ceilings.
+```text
+effective_permissions(pipeline):
+    effective = none                       # no policy yet: everything allowed
+    for scope in [engine, group, pipeline]:
+        if scope has a permissions policy:
+            if effective is not none:
+                for action in scope.allow:
+                    if action is not in effective:
+                        reject: scope widens its parent
+            own = allowed(scope.policy)
+            effective = own if effective is none else own intersect effective
+    return effective
+```
 
-A ceiling constrains only the nodes that can receive data from the output. An
-output with no surviving connection has no downstream nodes and satisfies its
-ceiling. Whether an output must be connected is a delivery concern, not a
-permission: a node that depends on an output being wired verifies its own
-connected outputs when it starts.
+Two rules follow from the pseudocode:
 
-When `policies.permissions` is also configured, a node's effective permission is
-the intersection of its engine/group/pipeline policy chain and every outport
-ceiling on every path that reaches it.
+- **Explicit widening is an error.** A scope that names an action in `allow`
+  that an enclosing scope excludes is rejected, so a pipeline author never
+  believes they granted an action they did not.
+- **Inherited exclusions are not widening.** A group with `default: allow`
+  under an engine that denies `data.reduce` is accepted; the engine's denial
+  still applies because the scopes intersect.
 
-An outport contract is part of the node's trusted declaration: the node
-guarantees in its implementation that the data the contract protects is emitted
-only on the contracted output. As with action declarations, this is not
-enforced at runtime. The check reuses the same graph reachability as the rest of
-the pipeline build.
+This differs from the "nearest scope wins" rule most policy families use. For
+permissions, a parent scope is a ceiling an operator sets for everything below
+it; letting a pipeline replace that ceiling would defeat its purpose.
 
-### Context requirement checking
+### Permission check
 
-RFC 0004 defines `policies.context` with entry declarations and the
-`required_in`/`optional_in`/`required_out` requirements. RFC 0004 keeps ownership
-of those definitions; this RFC is the enforcement home that verifies they hold
-for the pipeline graph:
+```text
+check_permissions(pipeline):
+    effective = effective_permissions(pipeline)
+    if effective is none: accept           # no policy at any scope
+    graph = the pipeline after unconnected nodes are removed
+    for each node N in graph, in name order:
+        for each action in declared_actions(N), in canonical order:
+            if action is not in effective:
+                reject: N performs action, naming the innermost policy scope
+```
 
-- **`required_in`** -- for the named node, every path that reaches it must carry
-  the entry: a reachable upstream node produces it and no node between removes it.
-- **`optional_in`** -- the entry may be absent; if present it must be the entry
-  RFC 0004 declares (type consistency defers to RFC 0004's definitions).
-- **`required_out`** -- the named node must produce the entry on its outputs.
+### Outport contract check
 
-A node's context production and consumption are read from its factory
-`context_declarations` (the RFC 0004 bindings it already carries). The check walks
-the resolved graph and reports an unsatisfied requirement with node and pipeline
-context. This is a configuration-time, declaration-level check: it verifies which
-named entries are guaranteed present, not the runtime values of those entries.
+```text
+check_contracts(pipeline):
+    graph = the pipeline after unconnected nodes are removed
+    for each (node, output, contract) declared in the original pipeline:
+        if output is not in the node's declared outputs (when it has any):
+            reject: contract on an undeclared output
+        if node is not in graph: continue          # never instantiated
+        if output has no connection in graph:
+            reject: contract on an unconnected output
+        for each node D reachable from output in graph:
+            if contract is an action ceiling:
+                for each action in declared_actions(D):
+                    if action is not in the ceiling:
+                        reject: D performs action downstream of output
+            if contract is an opaque output:
+                if D is not an exporter:
+                    reject: only exporters may receive opaque payloads
+                if D cannot send opaque payloads:
+                    reject: D cannot send opaque payloads
+```
 
-### Relationship to existing mechanisms
+Rules the pseudocode relies on:
 
-- **Pdata Context (RFC 0004).** The two features are configured separately:
-  `policies.context` is authored under RFC 0004's model, and `policies.permissions`
-  under this one. They do not reference each other's schema. This RFC consumes the
-  `policies.context` requirement declarations only to verify them, and otherwise
-  does not depend on context. Neither feature requires the other to be configured.
+- **The graph the engine builds.** Nodes that are removed because they are not
+  connected are never instantiated, so they are not checked. An output whose
+  only destinations are removed is unconnected.
+- **Literal port names.** Each connection's output port is compared by name; a
+  connection that omits the port uses the `default` output.
+- **Transitive reach.** Reachability follows every output of every reachable
+  node. A node reachable from several contracts must satisfy each. Several
+  action ceilings on the same output intersect.
+- **Pipeline boundary.** The walk stops at a topic exporter; a contract does
+  not follow data into another pipeline. A topic exporter is therefore never
+  declared with fewer actions than the pipelines it feeds may perform.
+- **Deterministic errors.** Violations are checked in a fixed order (source
+  node, output, downstream node, action) so the same configuration always
+  reports the same error.
 
-- **Codec feature (`pdata-codec`).** `data.decode` and `data.encode` cover
-  conversions a node performs between encoded bytes and native records,
-  including those carried out through the codec service (for example
-  materializing native records, or encoding to an output plan). Borrowing
-  encoded bytes, and forwarding bytes whose encoding already matches the output
-  plan, are neither.
+### Effective permission of a node
 
-- **Component inventory (RFC 0001).** The action declaration is cross-checked
-  against `#[component_inventory]` attributes for consistency. The component
-  inventory stays offline-only; this RFC does not change it.
+The two checks are independent and both must pass, so a node may perform an
+action only if both of the following allow it:
 
-### Validation flow and errors
+```text
+permitted(node, action):
+    action in effective_permissions(pipeline)
+    and for every ceiling whose output reaches node: action in ceiling
+```
 
-- Declaration-local checks that need no factory registry (for example, that an
-  action name is recognized) run in the config crate's existing
-  `PipelineConfig::validate`, accumulating into `Error::InvalidConfiguration`.
-- The graph- and policy-aware checks run in `validate_pipeline_contracts` in the
-  controller startup path, which has the resolved policies, the graph, and the
-  factory metadata.
+### Validation errors
 
-New error variants -- `NodeActionNotPermitted`, `PermissionWidensParentScope`,
-`OutportDownstreamActionDenied`, and `ContextRequirementUnmet` -- all carry
-`pipeline_group`, `pipeline`, and `node` context (and the output port for
-outport errors), consistent with existing startup errors, and are honored by
-`--validate-and-exit`.
+<!-- markdownlint-disable MD013 -->
+| Error | Reported when |
+| --- | --- |
+| Node action not permitted | a node declares an action its pipeline's effective permissions do not allow |
+| Permission widens parent scope | a scope's policy lists in `allow` an action an enclosing scope excludes |
+| Contradictory policy | a scope's policy lists the same action in `allow` and `deny` |
+| Downstream action denied | a node reachable from an action ceiling declares an action the ceiling does not allow |
+| Opaque output reaches node | a node reachable from an opaque output is a processor, or an exporter that cannot send opaque payloads |
+| Ceiling on undeclared output | a component places a ceiling on an output the node does not declare |
+| Ceiling on unconnected output | a ceiling's output has no connected destination |
+<!-- markdownlint-enable MD013 -->
+
+Every error names the pipeline group, pipeline, node, and, where relevant, the
+output and the action. Validate-only mode reports them the same way.
 
 ### Live reconfiguration
 
 Live reconfiguration validates a candidate configuration as a full engine
-snapshot before committing it. Because both checks live in the shared validation
-path, `PUT /groups/{group}/pipelines/{id}` and `POST /config/reconcile` inherit
-them: a candidate that violates permissions or context requirements is rejected
-with `422 Unprocessable Entity`, like any other validation failure.
+snapshot before committing it, so a candidate that violates permissions or a
+ceiling is rejected like any other invalid configuration and nothing is
+committed.
 
-- A per-pipeline `PUT` cannot mutate engine or group policy, so its candidate is
-  validated against the committed engine/group ceilings: it may tighten but not
-  exceed them.
-- `POST /config/reconcile` validates the full desired configuration up front, so
-  a widening child scope is rejected before any rollout starts, and engine and
-  group metadata is committed only after success.
-- Because permissions are checked only at build and never enforced at runtime,
-  changing them does not require a restart; overlapping rollout generations are
-  each validated independently against the same ceilings.
+- A per-pipeline update cannot change engine or group policy, so its candidate
+  is validated against the committed engine and group permissions: it may
+  narrow them but not exceed them.
+- A full reconcile validates the whole desired configuration before any rollout
+  starts, so a widening child scope is rejected up front.
+- Permissions are checked only during validation, so changing them requires no
+  restart.
 
-### What this does NOT do
+### Relationship to existing mechanisms
 
-- It does not enforce anything during pipeline runtime. Permissions are checked
-  only when a pipeline is built; after a configuration is accepted, the check does
-  nothing further.
+- **Component inventory (RFC 0001).** The same source scan that maintains the
+  component inventory checks that every production node declares its actions.
+  The inventory stays offline-only and does not record actions.
+- **Codecs.** `data.decode` and `data.encode` cover every conversion a node
+  performs between encoded bytes and native records, including conversions done
+  through the codec service.
+- **Pdata context (RFC 0004).** Permissions do not depend on context, and
+  context does not depend on permissions.
+
+### What this does not do
+
+- It does not enforce anything at runtime.
 - It does not model network, filesystem, cloud, or identity actions.
-- It does not model bringing data in or sending data out as permissions, since
-  every pipeline has a receiver and an exporter.
-- It does not vary permissions by signal type; a signal is runtime data and
-  cannot be determined from configuration for all nodes.
-- It does not inspect runtime context values; the context requirement check is
-  declaration-level only.
-- It does not let pipeline authors self-declare node actions in configuration;
-  the action declaration is a trusted contract in factory code.
-- It does not guarantee runtime behavior beyond the declared contracts, and does
-  not by itself prevent data loss from causes outside those contracts (crashes,
-  overflow, component bugs).
+- It does not vary permissions by signal type; a signal is runtime data.
+- It does not let pipeline authors declare node actions in configuration.
+- It does not guarantee behavior beyond the declared contracts.
 
 ## Drawbacks
 
-- Every new factory carries one more required field, and the factory `Clone`
-  impls must be updated in lockstep.
-- It introduces a second code-declared metadata system adjacent to the component
-  inventory, with a cross-check to keep them consistent.
-- The permissions family resolves by intersection, diverging from the dominant
-  nearest-scope-wins policy resolution, which is a learning cost.
-- Because a node's declared actions can depend on its configuration, its full
-  action set is only known after its configuration validates, and authors of
-  config-varying nodes carry a correctness and maintenance burden: the
-  configuration-dependent declaration must over-approximate and stay in sync with
-  runtime behavior, mitigated by the over-approximation rule and tests.
-- The transitive outport ceiling requires node authors to reason about their
-  entire downstream subgraph, not just the immediate neighbor.
+- Every component carries one more declaration that must be kept in sync with
+  its behavior. Components whose actions depend on configuration carry more:
+  they must analyze their configuration and over-approximate.
+- It adds a second code-declared metadata system next to the component
+  inventory.
+- Permissions resolve by narrowing, unlike most policy families, which is a
+  learning cost.
+- Components left undeclared (topic endpoints, unimplemented components) are
+  rejected by any restrictive policy.
+- Outport contracts require a component author to reason about the whole
+  subgraph downstream of an output, not only the immediate neighbor.
 
 ## Rationale and alternatives
 
-- **A small high-level action set vs a large vocabulary.** A larger set
-  (distinguishing sample from drop, batch from aggregate, buffer from retry,
-  duplicate from route) adds precision few operators need and more maintenance.
-  Starting with a small set of coarse effects keeps the policy language
-  approachable and expandable.
-- **No ingress/egress actions.** Every pipeline has a receiver and an exporter,
-  so permissions over them would be granted universally and carry no decision.
-- **Trusted declarations vs config-declared actions.** A configuration author
-  could misstate what a node does; factory code is authoritative. Chosen:
-  factory-declared.
-- **A separate `action-syntax` crate and factory field vs extending
-  `ComponentMeta`.** Extending `ComponentMeta` would add fewer declaration sites
-  but would change RFC 0001's offline-only contract. Chosen: a sibling leaf crate
-  plus a factory field, with an xtask cross-check.
-- **Naming `policies.permissions` vs `capabilities`.** The node-level
-  `capabilities` map already means extension dependency injection; reusing that
-  word would be ambiguous.
-- **One check for both contracts vs two passes.** Both contracts need the same
-  inputs and graph walk, so one check avoids duplicate passes.
-- **Checking only at build vs runtime enforcement.** Runtime enforcement would add
-  hot-path cost and a much larger surface. Chosen: validation only.
-- **Enforcement home for RFC 0004 requirements.** RFC 0004 defines context
-  requirements; verifying them needs the resolved graph and node metadata, which
-  this check already assembles. Making this the enforcement home avoids a second
-  graph-aware validator. RFC 0004 keeps its configuration definitions.
-- **Impact of not doing this.** Lossy or non-compliant pipelines, and pipelines
-  that require a context no node provides, remain silent misconfigurations
-  discovered only at runtime.
+- **A small, coarse vocabulary vs a large one.** Distinguishing sample from
+  drop, batch from aggregate, or buffer from retry adds precision few operators
+  need and more declarations to maintain.
+- **No ingress or egress actions.** Every pipeline has both, so such
+  permissions would carry no decision.
+- **Separate decode and encode vs one conversion action.** A single action
+  could not express "forward but never read", which the dead-letter case needs.
+- **Observe means a read that decides, not any read.** Nearly every node that
+  changes records reads them first, so counting every read would make
+  `data.observe` appear almost everywhere and say nothing. Limiting it to reads
+  that decide where records go, whether they survive, or what is displayed
+  keeps an inspect-only policy meaningful.
+- **Failure-path discards count as reduce.** An operator asking for a lossless
+  pipeline cares whether data can disappear, not why. A node that drops
+  accepted records when a channel is full or a send fails declares
+  `data.reduce`; a node that reports the failure upstream does not.
+- **Trusted declarations vs configuration-declared actions.** A configuration
+  author could misstate what a node does; the component is authoritative.
+- **Invalid configurations are rejected, not over-approximated.** Guessing an
+  action set for a configuration the node itself would reject adds a second,
+  diverging interpretation of the configuration.
+- **Contracts imply a connected output vs a separate wiring option or a
+  startup check.** A contract exists because the node intends to send data on that
+  output; an unconnected output would make that data disappear, which is never
+  what the ceiling's author intended. An explicit "required output" option
+  would add configuration without adding a choice. A check when the node starts
+  would also work, but only after a live update had been accepted, and
+  validate-only mode would not report it. Checking at validation catches the
+  mistake on every path, so no separate startup check is needed.
+- **Opaque outputs vs an action ceiling for dead letters.** An action ceiling
+  of "`data.encode` only" was tried first. It mislabelled raw forwarding as
+  encoding, rejected every exporter that might decode other input, and needed a
+  special exporter mode. An opaque output states the actual requirement: the
+  bytes must reach an exporter that sends them as they are.
+- **Raw access is an exporter capability, not decode permission.** The
+  dead-lettered message stays opaque, so no node can represent it as records.
+  Only exporters can take its raw bytes, and only to send them, so a processor
+  can never try to read the bad data while any exporter whose transport carries
+  arbitrary bytes can deliver it.
+- **Representation and contract together.** The opaque representation makes
+  reading the bytes impossible at runtime; the opaque output reports a path
+  that could not deliver them at validation, before any data flows.
+- **Policy shape: required default with allow and deny.** An allow list alone
+  is safe when new actions are added (they are denied) but makes "lossless" a
+  list of every other action. A deny list alone reads naturally for lossless
+  but silently permits actions added later. Allow and deny without a default
+  leaves unlisted actions ambiguous. A required `default` expresses each
+  scenario in one line and makes the treatment of future actions explicit.
+- **Widening: error vs silent intersection.** Intersecting alone would ignore an
+  explicit grant the parent forbids, leaving the author believing a node is
+  permitted. Rejecting only explicit grants keeps the narrowing semantics while
+  allowing a child to use `default: allow` under a stricter parent.
+- **The engine's own telemetry pipeline is exempt.** It carries the engine's
+  internal telemetry, which operators do not author, so operator permissions
+  do not constrain it. Outport contracts still apply to it.
+- **Validation only vs runtime enforcement.** Runtime enforcement would add
+  hot-path cost and a much larger surface.
+- **Naming: `permissions` vs `capabilities`.** Nodes already use
+  `capabilities` for extension dependency injection.
 
 ## Prior art
 
-- This repository's `#[capability]` -> `KNOWN_CAPABILITIES`,
-  `#[component_inventory]` -> `COMPONENT_INVENTORY`, and the codec registry's
-  `register_pdata_codec!` -> `PDATA_CODEC_FACTORIES` -> `CodecRegistry::validate`
-  are the templates for code-declared metadata checked at configuration time. The
-  `WiringContract` per-output constraint is the template for outport contracts,
-  and `validate_rate_limiter_bindings` is the template for a per-node,
-  resolved-policy-aware check in the controller startup path.
-- The `context` and `resources` policy families show how to add a config policy
-  family with its own resolution rule and CRD-compatible schema.
-- Policy-as-allowlist systems such as OPA and seccomp inform the allow/deny and
-  default-deny model.
-- The OpenTelemetry Collector has no equivalent node-effect permission model, so
-  this is new ground for an OTel pipeline engine.
+- This repository already validates code-declared component metadata at
+  configuration time (capabilities, codecs) and already enforces per-output
+  wiring rules (a maximum number of destinations per output). Outport
+  contracts extend the latter.
+- Allowlist policy systems such as OPA and seccomp inform the default-deny,
+  narrow-only model.
+- The OpenTelemetry Collector has no equivalent node-effect permission model.
+
+## Unresolved questions
+
+- **Error reporting.** The check reports the first violation in a fixed
+  order. Reporting every violation in one pass would help operators fix a
+  large configuration at once.
+- **Contracts across topics.** Should a contract follow data through a topic
+  into another pipeline? Today an opaque payload passed through a topic is
+  checked only by the receiving pipeline's own contracts.
+
+## Future possibilities
+
+- **Context requirements.** RFC 0004 lets a configuration declare context
+  entries. Verifying that required entries are produced upstream of the nodes
+  that need them is a graph check of the same shape as outport contracts, and
+  belongs with RFC 0004 or a follow-up RFC once that configuration exists.
+- **Required downstream actions.** A ceiling caps what may happen downstream; a
+  complementary rule could require that something does happen, for example that
+  data is encrypted before it leaves.
